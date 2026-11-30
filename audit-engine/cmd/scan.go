@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/audit"
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/cloud"
+	"github.com/cloudbusket/ai-auditor/audit-engine/internal/reporting"
 	"github.com/spf13/cobra"
 )
 
@@ -18,6 +20,7 @@ var (
 	scanTimeout      time.Duration
 	scanCloudProject string
 	scanFailOn       string
+	scanOutputHTML   string
 )
 
 var scanCmd = &cobra.Command{
@@ -71,6 +74,18 @@ security checks and combine their findings into one audit report.`,
 		})
 
 		report.Normalize()
+
+		if strings.TrimSpace(scanOutputHTML) != "" {
+			htmlReport, err := reporting.RenderHTML(report)
+			if err != nil {
+				return fmt.Errorf("generate HTML report: %w", err)
+			}
+			if err := os.WriteFile(scanOutputHTML, htmlReport, 0600); err != nil {
+				return fmt.Errorf("write HTML report %q: %w", scanOutputHTML, err)
+			}
+			fmt.Fprintf(cmd.ErrOrStderr(), "HTML report saved: %s\n", scanOutputHTML)
+		}
+
 		policyBreached, err := shouldFailOn(report, scanFailOn)
 		if err != nil {
 			return err
@@ -175,6 +190,12 @@ func init() {
 		"fail-on",
 		"none",
 		"Fail with exit code 2 when findings meet this severity threshold (none, critical, high, medium, low)",
+	)
+	scanCmd.Flags().StringVar(
+		&scanOutputHTML,
+		"output-html",
+		"",
+		"Write a standalone HTML audit report to this file",
 	)
 
 	rootCmd.AddCommand(scanCmd)
