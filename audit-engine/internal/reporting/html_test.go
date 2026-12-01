@@ -145,3 +145,65 @@ func TestRenderHTMLHandlesReportWithoutFindings(t *testing.T) {
 		t.Error("expected executive summary in empty report")
 	}
 }
+func TestRenderHTMLCoverageSummaryAndGaps(t *testing.T) {
+	report := checks.Report{
+		GeneratedAt:   time.Now().UTC(),
+		OverallStatus: checks.StatusWarning,
+		Coverage: []checks.Coverage{
+			{
+				Provider:      "GCP",
+				Category:      "Compute",
+				Status:        checks.CoverageCompleted,
+				ResourceCount: 3,
+				Message:       "Compute collection completed",
+			},
+			{
+				Provider: "GCP",
+				Category: "IAM",
+				Status:   checks.CoveragePermissionDenied,
+				Message:  "Permission denied while reading IAM",
+			},
+			{
+				Provider: "AWS",
+				Category: "EC2",
+				Status:   checks.CoverageNoData,
+				Message:  "No EC2 instances found",
+			},
+			{
+				Provider: "GCP",
+				Category: "Services",
+				Status:   checks.CoveragePartial,
+				Message:  "Some services could not be inspected",
+			},
+		},
+	}
+
+	html, err := RenderHTML(report)
+	if err != nil {
+		t.Fatalf("RenderHTML() error = %v", err)
+	}
+
+	output := string(html)
+
+	required := []string{
+		"Coverage summary",
+		"Coverage records",
+		"Completed",
+		"No data",
+		"Partial",
+		"Permission denied",
+		"Coverage gaps &amp; limitations",
+		"Permission denied while reading IAM",
+		"Some services could not be inspected",
+	}
+
+	for _, value := range required {
+		if !strings.Contains(output, value) {
+			t.Errorf("HTML report missing expected content %q", value)
+		}
+	}
+
+	if strings.Contains(output, "No collection gaps were recorded") {
+		t.Error("expected coverage gaps to be listed when gaps exist")
+	}
+}

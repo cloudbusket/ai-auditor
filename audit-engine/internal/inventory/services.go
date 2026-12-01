@@ -21,6 +21,8 @@ func collectServices(inv *Inventory) error {
 
 	out, err := cmd.Output()
 	if err != nil {
+		recordServicesCollectionError(inv, err.Error())
+
 		return nil
 	}
 
@@ -46,15 +48,21 @@ func collectServices(inv *Inventory) error {
 			Name: strings.TrimSuffix(unit, ".service"),
 		}
 
-		fillServiceDetails(unit, &service)
+		if err := fillServiceDetails(unit, &service); err != nil {
+			recordServicesCollectionError(inv, err.Error())
+		}
 
 		inv.Services = append(inv.Services, service)
+	}
+
+	if err := scanner.Err(); err != nil {
+		recordServicesCollectionError(inv, err.Error())
 	}
 
 	return nil
 }
 
-func fillServiceDetails(unit string, svc *ServiceInfo) {
+func fillServiceDetails(unit string, svc *ServiceInfo) error {
 
 	cmd := exec.Command(
 		"systemctl",
@@ -70,7 +78,7 @@ func fillServiceDetails(unit string, svc *ServiceInfo) {
 
 	out, err := cmd.Output()
 	if err != nil {
-		return
+		return err
 	}
 
 	lines := strings.Split(string(out), "\n")
@@ -108,4 +116,16 @@ func fillServiceDetails(unit string, svc *ServiceInfo) {
 			svc.MainPID = pid
 		}
 	}
+
+	return nil
+}
+
+// recordServicesCollectionError preserves multiple collection errors.
+func recordServicesCollectionError(inv *Inventory, message string) {
+	if inv.ServicesCollectionError == "" {
+		inv.ServicesCollectionError = message
+		return
+	}
+
+	inv.ServicesCollectionError += "; " + message
 }

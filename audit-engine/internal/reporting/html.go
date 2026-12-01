@@ -16,17 +16,37 @@ type riskCount struct {
 	Label string
 	Count int
 }
+type coverageSummary struct {
+	Total            int
+	Completed        int
+	NoData           int
+	Partial          int
+	PermissionDenied int
+	APIDisabled      int
+	NotConfigured    int
+	Unsupported      int
+	Errors           int
+}
+
+type coverageGap struct {
+	Provider string
+	Category string
+	Status   string
+	Message  string
+}
 
 type reportData struct {
-	Report         checks.Report
-	Generated      string
-	Executive      string
-	TotalFindings  int
-	RiskCounts     []riskCount
-	PriorityCounts []riskCount
-	TopFindings    []checks.Finding
-	Actions        []string
-	Findings       []checks.Finding
+	Report          checks.Report
+	Generated       string
+	Executive       string
+	TotalFindings   int
+	RiskCounts      []riskCount
+	PriorityCounts  []riskCount
+	TopFindings     []checks.Finding
+	Actions         []string
+	Findings        []checks.Finding
+	CoverageSummary coverageSummary
+	CoverageGaps    []coverageGap
 }
 
 var reportTemplate = template.Must(template.New("audit-report").Funcs(template.FuncMap{
@@ -200,12 +220,51 @@ footer{text-align:center;padding:22px;color:var(--muted);font-size:13px}
 {{range .Report.Modules}}<tr><td>{{.Name}}</td><td>{{moduleStatus .Status}}</td><td>{{.Message}}</td><td>{{.DurationMs}} ms</td></tr>{{end}}
 </tbody></table>
 {{else}}<p>No module execution data recorded.</p>{{end}}
+<h3>Coverage summary</h3>
+{{if .Report.Coverage}}
+<div class="metrics">
+<div class="metric"><strong>{{.CoverageSummary.Total}}</strong><span>Coverage records</span></div>
+<div class="metric"><strong>{{.CoverageSummary.Completed}}</strong><span>Completed</span></div>
+<div class="metric"><strong>{{.CoverageSummary.NoData}}</strong><span>No data</span></div>
+<div class="metric"><strong>{{.CoverageSummary.Partial}}</strong><span>Partial</span></div>
+<div class="metric"><strong>{{.CoverageSummary.PermissionDenied}}</strong><span>Permission denied</span></div>
+<div class="metric"><strong>{{.CoverageSummary.APIDisabled}}</strong><span>API disabled</span></div>
+<div class="metric"><strong>{{.CoverageSummary.NotConfigured}}</strong><span>Not configured</span></div>
+<div class="metric"><strong>{{.CoverageSummary.Unsupported}}</strong><span>Unsupported</span></div>
+<div class="metric"><strong>{{.CoverageSummary.Errors}}</strong><span>Errors</span></div>
+</div>
+{{else}}
+<p>No coverage records are available to summarize.</p>
+{{end}}
 <h3>Coverage details</h3>
 {{if .Report.Coverage}}
 <table><thead><tr><th>Provider</th><th>Category</th><th>Status</th><th>Resources</th><th>Details</th></tr></thead><tbody>
 {{range .Report.Coverage}}<tr><td>{{.Provider}}</td><td>{{.Category}}</td><td>{{coverageStatus .Status}}</td><td>{{.ResourceCount}}</td><td>{{.Message}}</td></tr>{{end}}
 </tbody></table>
 {{else}}<p>No detailed coverage data recorded.</p>{{end}}
+<h3>Coverage gaps &amp; limitations</h3>
+{{if .CoverageGaps}}
+<table>
+<thead>
+<tr><th>Provider</th><th>Category</th><th>Status</th><th>Details</th></tr>
+</thead>
+<tbody>
+{{range .CoverageGaps}}
+<tr>
+<td>{{.Provider}}</td>
+<td>{{.Category}}</td>
+<td>{{.Status}}</td>
+<td>{{.Message}}</td>
+</tr>
+{{end}}
+</tbody>
+</table>
+<p class="muted">These collection gaps may limit the completeness of the assessment. Review the details and consider rerunning the audit after resolving the underlying issues.</p>
+{{else if .Report.Coverage}}
+<p>No collection gaps were recorded in the coverage data. This does not guarantee that every possible resource or security condition was assessed.</p>
+{{else}}
+<p>Coverage information was not recorded; assessment completeness cannot be determined from coverage data.</p>
+{{end}}
 </section>
 
 <section>
@@ -259,16 +318,19 @@ func RenderHTML(report checks.Report) ([]byte, error) {
 	report.Modules = append([]checks.ModuleResult(nil), report.Modules...)
 	report.Coverage = append([]checks.Coverage(nil), report.Coverage...)
 	report.Normalize()
+	coverageStats, coverageGaps := summarizeCoverage(report.Coverage)
 
 	data := reportData{
-		Report:         report,
-		Generated:      report.GeneratedAt.UTC().Format("02 Jan 2006 15:04:05 UTC"),
-		TotalFindings:  len(report.Findings),
-		RiskCounts:     countRiskBands(report.Findings),
-		PriorityCounts: countPriorities(report.Findings),
-		TopFindings:    topFindings(report.Findings, 5),
-		Actions:        priorityActions(report.Findings, 5),
-		Findings:       report.Findings,
+		Report:          report,
+		Generated:       report.GeneratedAt.UTC().Format("02 Jan 2006 15:04:05 UTC"),
+		TotalFindings:   len(report.Findings),
+		RiskCounts:      countRiskBands(report.Findings),
+		PriorityCounts:  countPriorities(report.Findings),
+		TopFindings:     topFindings(report.Findings, 5),
+		Actions:         priorityActions(report.Findings, 5),
+		Findings:        report.Findings,
+		CoverageSummary: coverageStats,
+		CoverageGaps:    coverageGaps,
 	}
 
 	data.Executive = executiveSummary(report)
@@ -279,6 +341,77 @@ func RenderHTML(report checks.Report) ([]byte, error) {
 	}
 
 	return output.Bytes(), nil
+}
+func summarizeCoverage(records []checks.Coverage) (coverageSummary, []coverageGap) {
+	summary := coverageSummary{
+		Total: len(records),
+	}
+	gaps := make([]coverageGap, 0)
+
+	for _, record := range records {
+		switch record.Status {
+		case checks.CoverageCompleted:
+			summary.Completed++
+		case checks.CoverageNoData:
+			summary.NoData++
+		case checks.CoveragePartial:
+			summary.Partial++
+		case checks.CoveragePermissionDenied:
+			summary.PermissionDenied++
+		case checks.CoverageAPIDisabled:
+			summary.APIDisabled++
+		case checks.CoverageNotConfigured:
+			summary.NotConfigured++
+		case checks.CoverageUnsupported:
+			summary.Unsupported++
+		case checks.CoverageError:
+			summary.Errors++
+		default:
+			summary.Errors++
+		}
+
+		switch record.Status {
+		case checks.CoveragePartial,
+			checks.CoveragePermissionDenied,
+			checks.CoverageAPIDisabled,
+			checks.CoverageNotConfigured,
+			checks.CoverageUnsupported,
+			checks.CoverageError:
+
+			message := strings.TrimSpace(record.Message)
+			if message == "" {
+				message = coverageStatusExplanation(record.Status)
+			}
+
+			gaps = append(gaps, coverageGap{
+				Provider: record.Provider,
+				Category: record.Category,
+				Status:   displayLabel(string(record.Status)),
+				Message:  message,
+			})
+		}
+	}
+
+	return summary, gaps
+}
+
+func coverageStatusExplanation(status checks.CoverageStatus) string {
+	switch status {
+	case checks.CoveragePartial:
+		return "Collection was partially completed; some assessment data may be missing."
+	case checks.CoveragePermissionDenied:
+		return "Required permissions were insufficient to collect this data."
+	case checks.CoverageAPIDisabled:
+		return "The required provider API or service is disabled."
+	case checks.CoverageNotConfigured:
+		return "Required configuration or discovery information was unavailable."
+	case checks.CoverageUnsupported:
+		return "This assessment category is not supported."
+	case checks.CoverageError:
+		return "Collection encountered an error."
+	default:
+		return "Assessment coverage requires review."
+	}
 }
 
 func countRiskBands(findings []checks.Finding) []riskCount {

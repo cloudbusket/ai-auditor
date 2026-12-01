@@ -1,6 +1,7 @@
 package inventory
 
 import (
+	"fmt"
 	"net"
 )
 
@@ -26,7 +27,9 @@ func collectNetwork(inv *Inventory) error {
 		}
 
 		addrs, err := iface.Addrs()
-		if err == nil {
+		if err != nil {
+			inv.NetworkCollectionErrors = append(inv.NetworkCollectionErrors, fmt.Sprintf("%s: %v", iface.Name, err))
+		} else {
 
 			for _, addr := range addrs {
 

@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"strings"
 	"syscall"
@@ -59,6 +60,7 @@ func collectDisk(inv *Inventory) error {
 
 		err := syscall.Statfs(mount, &stat)
 		if err != nil {
+			inv.DiskCollectionErrors = append(inv.DiskCollectionErrors, fmt.Sprintf("%s: %v", mount, err))
 			continue
 		}
 
@@ -89,6 +91,9 @@ func collectDisk(inv *Inventory) error {
 			UsedPercent: usedPct,
 		})
 
+	}
+	if err := scanner.Err(); err != nil {
+		inv.DiskCollectionErrors = append(inv.DiskCollectionErrors, err.Error())
 	}
 
 	return nil

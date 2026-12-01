@@ -6,20 +6,23 @@ import (
 )
 
 type Inventory struct {
-	Hostname            string                  `json:"hostname"`
-	Cloud               CloudInfo               `json:"cloud,omitempty"`
-	OS                  OSInfo                  `json:"os"`
-	Kernel              KernelInfo              `json:"kernel"`
-	CPU                 CPUInfo                 `json:"cpu"`
-	Memory              MemoryInfo              `json:"memory"`
-	Disk                []DiskInfo              `json:"disk,omitempty"`
-	Network             []NetworkInfo           `json:"network,omitempty"`
-	Ports               []ListeningPort         `json:"ports,omitempty"`
-	PortCollectionError string                  `json:"port_collection_error,omitempty"`
-	Virtualization      Virtualization          `json:"virtualization,omitempty"`
-	Services            []ServiceInfo           `json:"services,omitempty"`
-	Docker              *docker.Inventory       `json:"docker,omitempty"`
-	Kubernetes          *k8sinventory.Inventory `json:"kubernetes,omitempty"`
+	Hostname                string                  `json:"hostname"`
+	Cloud                   CloudInfo               `json:"cloud,omitempty"`
+	OS                      OSInfo                  `json:"os"`
+	Kernel                  KernelInfo              `json:"kernel"`
+	CPU                     CPUInfo                 `json:"cpu"`
+	Memory                  MemoryInfo              `json:"memory"`
+	Disk                    []DiskInfo              `json:"disk,omitempty"`
+	DiskCollectionErrors    []string                `json:"disk_collection_errors,omitempty"`
+	Network                 []NetworkInfo           `json:"network,omitempty"`
+	NetworkCollectionErrors []string                `json:"network_collection_errors,omitempty"`
+	Ports                   []ListeningPort         `json:"ports,omitempty"`
+	PortCollectionError     string                  `json:"port_collection_error,omitempty"`
+	Virtualization          Virtualization          `json:"virtualization,omitempty"`
+	Services                []ServiceInfo           `json:"services,omitempty"`
+	ServicesCollectionError string                  `json:"services_collection_error,omitempty"`
+	Docker                  *docker.Inventory       `json:"docker,omitempty"`
+	Kubernetes              *k8sinventory.Inventory `json:"kubernetes,omitempty"`
 }
 
 type OSInfo struct {

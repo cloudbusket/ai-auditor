@@ -9,18 +9,22 @@ import (
 	"time"
 
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/audit"
+	"github.com/cloudbusket/ai-auditor/audit-engine/internal/checks"
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/cloud"
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/reporting"
 	"github.com/spf13/cobra"
 )
 
 var (
-	scanTarget       string
-	scanFormat       string
-	scanTimeout      time.Duration
-	scanCloudProject string
-	scanFailOn       string
-	scanOutputHTML   string
+	scanTarget        string
+	scanFormat        string
+	scanTimeout       time.Duration
+	scanCloudProject  string
+	scanCloudProvider string
+	scanAWSRegion     string
+	scanFailOn        string
+	scanOutputHTML    string
+	scanQualityCheck  bool
 )
 
 var scanCmd = &cobra.Command{
@@ -53,15 +57,29 @@ security checks and combine their findings into one audit report.`,
 		if err != nil {
 			return err
 		}
-
 		var cloudCollector cloud.Collector
 
-		if strings.TrimSpace(scanCloudProject) != "" {
-			collector, err := cloud.NewGCPCollector(ctx)
-			if err != nil {
-				return fmt.Errorf("initialize GCP cloud collector: %w", err)
+		selection, err := resolveCloudProvider(scanCloudProvider, scanCloudProject)
+		if err != nil {
+			return err
+		}
+
+		if selection.enabled {
+			switch selection.provider {
+			case "gcp":
+				collector, err := cloud.NewGCPCollector(ctx)
+				if err != nil {
+					return fmt.Errorf("initialize GCP cloud collector: %w", err)
+				}
+				cloudCollector = collector
+
+			case "aws":
+				collector, err := cloud.NewAWSCollector(ctx, scanAWSRegion)
+				if err != nil {
+					return fmt.Errorf("initialize AWS cloud collector: %w", err)
+				}
+				cloudCollector = collector
 			}
-			cloudCollector = collector
 		}
 
 		report := audit.Run(ctx, scanner, audit.Config{
@@ -69,11 +87,16 @@ security checks and combine their findings into one audit report.`,
 			Timeout:        scanTimeout,
 			CloudCollector: cloudCollector,
 			CloudConfig: cloud.Config{
-				ProjectID: strings.TrimSpace(scanCloudProject),
+				ProjectID: selection.projectID,
 			},
 		})
 
 		report.Normalize()
+
+		var qualityDiagnostics []checks.QualityDiagnostic
+		if scanQualityCheck {
+			qualityDiagnostics = checks.ValidateQuality(report)
+		}
 
 		if strings.TrimSpace(scanOutputHTML) != "" {
 			htmlReport, err := reporting.RenderHTML(report)
@@ -95,7 +118,18 @@ security checks and combine their findings into one audit report.`,
 		case "json":
 			enc := json.NewEncoder(cmd.OutOrStdout())
 			enc.SetIndent("", "  ")
-			if err := enc.Encode(report); err != nil {
+			if scanQualityCheck {
+				output := struct {
+					Report  checks.Report              `json:"report"`
+					Quality []checks.QualityDiagnostic `json:"quality"`
+				}{
+					Report:  report,
+					Quality: qualityDiagnostics,
+				}
+				if err := enc.Encode(output); err != nil {
+					return err
+				}
+			} else if err := enc.Encode(report); err != nil {
 				return err
 			}
 
@@ -144,6 +178,21 @@ security checks and combine their findings into one audit report.`,
 
 			fmt.Fprintf(out, "\nTotal findings: %d\n", len(report.Findings))
 
+			if scanQualityCheck {
+				fmt.Fprintln(out, "\nReport quality:")
+				if len(qualityDiagnostics) == 0 {
+					fmt.Fprintln(out, "  No report-quality issues detected.")
+				} else {
+					for _, diagnostic := range qualityDiagnostics {
+						fmt.Fprintf(out, "  [%s] %s (%s)\n",
+							diagnostic.Code,
+							diagnostic.Message,
+							diagnostic.Severity,
+						)
+					}
+				}
+			}
+
 		}
 
 		if policyBreached {
@@ -185,6 +234,19 @@ func init() {
 		"",
 		"GCP project ID to include in the cloud discovery assessment",
 	)
+
+	scanCmd.Flags().StringVar(
+		&scanCloudProvider,
+		"cloud-provider",
+		"",
+		"Cloud provider to assess: gcp, aws, or none",
+	)
+	scanCmd.Flags().StringVar(
+		&scanAWSRegion,
+		"aws-region",
+		"",
+		"AWS region (defaults to AWS SDK configuration)",
+	)
 	scanCmd.Flags().StringVar(
 		&scanFailOn,
 		"fail-on",
@@ -196,6 +258,13 @@ func init() {
 		"output-html",
 		"",
 		"Write a standalone HTML audit report to this file",
+	)
+
+	scanCmd.Flags().BoolVar(
+		&scanQualityCheck,
+		"quality-check",
+		false,
+		"Include report-quality diagnostics (does not affect security policy)",
 	)
 
 	rootCmd.AddCommand(scanCmd)
