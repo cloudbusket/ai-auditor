@@ -12,8 +12,9 @@ import (
 func dockerTestInventory() *inventory.Inventory {
 	return &inventory.Inventory{
 		Docker: &docker.Inventory{
-			CLIAvailable:    true,
-			DaemonAvailable: true,
+			CLIAvailable:        true,
+			DaemonAvailable:     true,
+			ContainersCollected: true,
 		},
 	}
 }
@@ -413,6 +414,7 @@ func TestCheckDockerIncompleteInventoryEvidence(t *testing.T) {
 	inv := dockerTestInventory()
 
 	inv.Docker.Error = "image collection failed"
+	inv.Docker.ContainersCollected = true
 	inv.Docker.Containers = []docker.Container{{ID: "container-1"}}
 	inv.Docker.Images = []docker.Image{{ID: "image-1"}}
 	inv.Docker.Networks = []docker.Network{{ID: "network-1"}}
@@ -442,6 +444,74 @@ func TestCheckDockerIncompleteInventoryEvidence(t *testing.T) {
 		if got := f.Evidence[key]; got != want {
 			t.Errorf("DCK004 evidence[%q]: expected %v, got %v",
 				key, want, got)
+		}
+	}
+}
+
+func TestCheckDockerIncompleteContainerCollection(t *testing.T) {
+	r := NewReport()
+	inv := dockerTestInventory()
+
+	inv.Docker.ContainersCollected = false
+	inv.Docker.Containers = []docker.Container{{ID: "partially-observed"}}
+
+	checkDocker(&r, inv)
+
+	for _, id := range []string{"DCK002", "DCK003"} {
+		f := findDockerFinding(t, r, id)
+		if f.Status != StatusWarning {
+			t.Errorf("%s: expected warning for incomplete collection, got %q", id, f.Status)
+		}
+		if f.Evidence["containers_collected"] != false {
+			t.Errorf("%s: expected containers_collected=false, got %v",
+				id, f.Evidence["containers_collected"])
+		}
+	}
+}
+
+func TestCheckDockerFindingsDiscloseIncompleteCollection(t *testing.T) {
+	r := NewReport()
+	inv := dockerTestInventory()
+
+	inv.Docker.ContainersCollected = false
+	inv.Docker.Containers = []docker.Container{
+		{
+			ID:      "unhealthy-1",
+			Name:    "unhealthy-app",
+			State:   "running",
+			Status:  "Up 5 minutes (unhealthy)",
+			Running: true,
+			Health:  "unhealthy",
+		},
+		{
+			ID:      "stopped-1",
+			Name:    "stopped-app",
+			State:   "exited",
+			Status:  "Exited (1)",
+			Running: false,
+		},
+	}
+
+	checkDocker(&r, inv)
+
+	unhealthy := findDockerFinding(t, r, "DCK002")
+	if unhealthy.Status != StatusCritical {
+		t.Errorf("expected DCK002 critical, got %q", unhealthy.Status)
+	}
+
+	stopped := findDockerFinding(t, r, "DCK003")
+	if stopped.Status != StatusWarning {
+		t.Errorf("expected DCK003 warning, got %q", stopped.Status)
+	}
+
+	for _, f := range []Finding{unhealthy, stopped} {
+		if f.Evidence["containers_collected"] != false {
+			t.Errorf("%s: expected containers_collected=false, got %v",
+				f.ID, f.Evidence["containers_collected"])
+		}
+		if f.Evidence["inventory_complete"] != false {
+			t.Errorf("%s: expected inventory_complete=false, got %v",
+				f.ID, f.Evidence["inventory_complete"])
 		}
 	}
 }

@@ -14,7 +14,7 @@ func collectServices(inv *Inventory) error {
 		"systemctl",
 		"list-units",
 		"--type=service",
-		"--state=running",
+		"--all",
 		"--no-legend",
 		"--no-pager",
 	)

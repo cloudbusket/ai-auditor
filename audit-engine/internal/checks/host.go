@@ -229,7 +229,24 @@ func checkServices(report *Report, inv *inventory.Inventory) {
 		}
 	}
 
-	if failedCount == 0 {
+	if inv.ServicesCollectionError != "" {
+		report.Add(Finding{
+			ID:             "SVC001",
+			Category:       "service",
+			Asset:          "system services",
+			Status:         StatusWarning,
+			Severity:       "medium",
+			Message:        "Service inventory is incomplete; service health could not be fully verified.",
+			Description:    "Some service information could not be collected. Known failed services, if any, are reported separately.",
+			Recommendation: "Check systemd availability and permissions, then rerun the audit. Review the collection error before treating the service inventory as complete.",
+			Evidence: map[string]any{
+				"checked_services":    len(inv.Services),
+				"failed_services":     failedCount,
+				"collection_complete": false,
+				"collection_error":    inv.ServicesCollectionError,
+			},
+		})
+	} else if failedCount == 0 {
 		report.Add(Finding{
 			ID:          "SVC001",
 			Category:    "service",
@@ -239,8 +256,9 @@ func checkServices(report *Report, inv *inventory.Inventory) {
 			Message:     "No failed services were reported by inventory.",
 			Description: "The collected service inventory did not report any services in a failed state.",
 			Evidence: map[string]any{
-				"checked_services": len(inv.Services),
-				"failed_services":  0,
+				"checked_services":    len(inv.Services),
+				"failed_services":     0,
+				"collection_complete": true,
 			},
 		})
 	}

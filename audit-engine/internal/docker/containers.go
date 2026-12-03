@@ -3,6 +3,7 @@ package docker
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"os/exec"
 	"strings"
 )
@@ -32,7 +33,7 @@ func collectContainers(inv *Inventory) error {
 
 		var c dockerContainer
 		if err := json.Unmarshal([]byte(line), &c); err != nil {
-			continue
+			return fmt.Errorf("parse Docker container record: %w", err)
 		}
 
 		health := strings.ToLower(strings.TrimSpace(c.Health))

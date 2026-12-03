@@ -8,6 +8,7 @@ type Inventory struct {
 	Error                 string         `json:"error,omitempty"`
 	Version               VersionInfo    `json:"version,omitempty"`
 	Containers            []Container    `json:"containers,omitempty"`
+	ContainersCollected   bool           `json:"containers_collected"`
 	Images                []Image        `json:"images,omitempty"`
 	Networks              []Network      `json:"networks,omitempty"`
 	Volumes               []Volume       `json:"volumes,omitempty"`

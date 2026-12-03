@@ -144,8 +144,24 @@ func checkDocker(report *Report, inv *inventory.Inventory) {
 			Recommendation: "Inspect each container with docker inspect and review its " +
 				"logs using docker logs. Investigate the health-check failure before restarting the container.",
 			Evidence: map[string]any{
-				"unhealthy_count": len(unhealthyEvidence),
-				"containers":      unhealthyEvidence,
+				"unhealthy_count":      len(unhealthyEvidence),
+				"containers":           unhealthyEvidence,
+				"containers_collected": d.ContainersCollected,
+				"inventory_complete":   d.ContainersCollected,
+			},
+		})
+	} else if !d.ContainersCollected {
+		report.Add(Finding{
+			ID:          "DCK002",
+			Category:    "docker",
+			Asset:       "Docker containers",
+			Status:      StatusWarning,
+			Severity:    "medium",
+			Message:     "Unhealthy container status could not be fully verified because container collection was incomplete.",
+			Description: "A clean result cannot be confirmed without a complete Docker container inventory.",
+			Evidence: map[string]any{
+				"containers_collected": false,
+				"observed_count":       len(d.Containers),
 			},
 		})
 	} else {
@@ -179,8 +195,24 @@ func checkDocker(report *Report, inv *inventory.Inventory) {
 			Recommendation: "Confirm whether these containers should be running. " +
 				"Review their exit status and restart policy before taking action.",
 			Evidence: map[string]any{
-				"stopped_count": len(stoppedEvidence),
-				"containers":    stoppedEvidence,
+				"stopped_count":        len(stoppedEvidence),
+				"containers":           stoppedEvidence,
+				"containers_collected": d.ContainersCollected,
+				"inventory_complete":   d.ContainersCollected,
+			},
+		})
+	} else if !d.ContainersCollected {
+		report.Add(Finding{
+			ID:          "DCK003",
+			Category:    "docker",
+			Asset:       "Docker containers",
+			Status:      StatusWarning,
+			Severity:    "medium",
+			Message:     "Stopped container status could not be fully verified because container collection was incomplete.",
+			Description: "A clean result cannot be confirmed without a complete Docker container inventory.",
+			Evidence: map[string]any{
+				"containers_collected": false,
+				"observed_count":       len(d.Containers),
 			},
 		})
 	} else {

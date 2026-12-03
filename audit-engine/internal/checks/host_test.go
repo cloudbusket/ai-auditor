@@ -319,3 +319,62 @@ func TestCheckServicesHealthyEvidence(t *testing.T) {
 		t.Errorf("expected 0 failed services, got %v", f.Evidence["failed_services"])
 	}
 }
+
+func TestCheckServicesCollectionError(t *testing.T) {
+	r := NewReport()
+	inv := &inventory.Inventory{
+		Services: []inventory.ServiceInfo{
+			{Name: "ssh.service", State: "running"},
+		},
+		ServicesCollectionError: "systemctl permission denied",
+	}
+
+	checkServices(&r, inv)
+
+	if len(r.Findings) != 1 {
+		t.Fatalf("expected one finding, got %d", len(r.Findings))
+	}
+
+	f := r.Findings[0]
+	if f.Status != StatusWarning {
+		t.Fatalf("expected warning status, got %q", f.Status)
+	}
+	if f.Evidence["collection_complete"] != false {
+		t.Errorf("expected collection_complete=false, got %v", f.Evidence["collection_complete"])
+	}
+	if f.Evidence["collection_error"] != "systemctl permission denied" {
+		t.Errorf("unexpected collection error: %v", f.Evidence["collection_error"])
+	}
+}
+
+func TestCheckServicesFailedAndCollectionError(t *testing.T) {
+	r := NewReport()
+	inv := &inventory.Inventory{
+		Services: []inventory.ServiceInfo{
+			{Name: "nginx.service", State: "failed", SubState: "failed"},
+		},
+		ServicesCollectionError: "some service details unavailable",
+	}
+
+	checkServices(&r, inv)
+
+	if len(r.Findings) != 2 {
+		t.Fatalf("expected critical and warning findings, got %d", len(r.Findings))
+	}
+
+	criticalCount := 0
+	warningCount := 0
+	for _, f := range r.Findings {
+		switch f.Status {
+		case StatusCritical:
+			criticalCount++
+		case StatusWarning:
+			warningCount++
+		}
+	}
+
+	if criticalCount != 1 || warningCount != 1 {
+		t.Errorf("expected 1 critical and 1 warning; got %d critical and %d warning",
+			criticalCount, warningCount)
+	}
+}

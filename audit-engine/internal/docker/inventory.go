@@ -43,6 +43,11 @@ func Collect() (*Inventory, error) {
 	for _, collector := range collectors {
 		if err := collector.run(inv); err != nil {
 			collectionErrors = append(collectionErrors, fmt.Sprintf("%s: %v", collector.name, err))
+			continue
+		}
+
+		if collector.name == "containers" {
+			inv.ContainersCollected = true
 		}
 	}
 
