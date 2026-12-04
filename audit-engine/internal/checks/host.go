@@ -216,14 +216,54 @@ func checkServices(report *Report, inv *inventory.Inventory) {
 					s.Name, s.Name,
 				),
 				Evidence: map[string]any{
-					"name":           s.Name,
-					"description":    s.Description,
-					"state":          s.State,
-					"sub_state":      s.SubState,
-					"enabled":        s.Enabled,
-					"active_since":   s.ActiveSince,
-					"main_pid":       s.MainPID,
-					"memory_current": s.MemoryCurrent,
+					"name":              s.Name,
+					"description":       s.Description,
+					"state":             s.State,
+					"sub_state":         s.SubState,
+					"load_state":        s.LoadState,
+					"unit_file_state":   s.UnitFileState,
+					"enabled":           s.Enabled,
+					"active_since":      s.ActiveSince,
+					"main_pid":          s.MainPID,
+					"memory_current":    s.MemoryCurrent,
+					"user":              s.User,
+					"fragment_path":     s.FragmentPath,
+					"restart":           s.Restart,
+					"n_restarts":        s.NRestarts,
+					"type":              s.Type,
+					"result":            s.Result,
+					"working_directory": s.WorkingDirectory,
+				},
+			})
+		}
+	}
+
+	// Detect services that systemd is actively attempting to restart.
+	// Historical restart counts alone are not sufficient evidence of a problem.
+	for _, s := range inv.Services {
+		if strings.EqualFold(s.State, "activating") &&
+			strings.EqualFold(s.SubState, "auto-restart") {
+			report.Add(Finding{
+				ID:       "SVC002",
+				Category: "service",
+				Asset:    s.Name,
+				Status:   StatusWarning,
+				Severity: "medium",
+				Message: fmt.Sprintf(
+					"Service %s is currently in an automatic restart cycle.",
+					s.Name,
+				),
+				Description: "Systemd reports that the service is activating and waiting for an automatic restart. This may indicate repeated service failures.",
+				Recommendation: fmt.Sprintf(
+					"Inspect `systemctl status %s` and `journalctl -u %s` to identify the cause. Do not restart or modify the service until the cause is understood.",
+					s.Name, s.Name,
+				),
+				Evidence: map[string]any{
+					"name":       s.Name,
+					"state":      s.State,
+					"sub_state":  s.SubState,
+					"n_restarts": s.NRestarts,
+					"result":     s.Result,
 				},
 			})
 		}

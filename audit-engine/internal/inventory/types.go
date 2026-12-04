@@ -101,12 +101,22 @@ type CloudInfo struct {
 }
 
 type ServiceInfo struct {
-	Name          string `json:"name"`
-	Description   string `json:"description,omitempty"`
-	State         string `json:"state"`
-	SubState      string `json:"sub_state,omitempty"`
-	Enabled       bool   `json:"enabled"`
-	ActiveSince   string `json:"active_since,omitempty"`
-	MainPID       int    `json:"main_pid,omitempty"`
-	MemoryCurrent string `json:"memory_current,omitempty"`
+	Name             string `json:"name"`
+	Description      string `json:"description,omitempty"`
+	State            string `json:"state"`
+	SubState         string `json:"sub_state,omitempty"`
+	LoadState        string `json:"load_state,omitempty"`
+	UnitFileState    string `json:"unit_file_state,omitempty"`
+	Enabled          bool   `json:"enabled"`
+	ActiveSince      string `json:"active_since,omitempty"`
+	MainPID          int    `json:"main_pid,omitempty"`
+	MemoryCurrent    string `json:"memory_current,omitempty"`
+	ExecStart        string `json:"exec_start,omitempty"`
+	User             string `json:"user,omitempty"`
+	FragmentPath     string `json:"fragment_path,omitempty"`
+	Restart          string `json:"restart,omitempty"`
+	NRestarts        int    `json:"n_restarts,omitempty"`
+	Type             string `json:"type,omitempty"`
+	Result           string `json:"result,omitempty"`
+	WorkingDirectory string `json:"working_directory,omitempty"`
 }

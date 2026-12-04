@@ -240,14 +240,23 @@ func TestCheckServicesEvidence(t *testing.T) {
 	inv := &inventory.Inventory{
 		Services: []inventory.ServiceInfo{
 			{
-				Name:          "nginx.service",
-				Description:   "Web server",
-				State:         "failed",
-				SubState:      "failed",
-				Enabled:       true,
-				ActiveSince:   "2026-10-31T10:00:00Z",
-				MainPID:       1234,
-				MemoryCurrent: "1048576",
+				Name:             "nginx.service",
+				Description:      "Web server",
+				State:            "failed",
+				SubState:         "failed",
+				Enabled:          true,
+				ActiveSince:      "2026-10-31T10:00:00Z",
+				MainPID:          1234,
+				MemoryCurrent:    "1048576",
+				LoadState:        "loaded",
+				UnitFileState:    "enabled",
+				User:             "www-data",
+				FragmentPath:     "/usr/lib/systemd/system/nginx.service",
+				Restart:          "on-failure",
+				NRestarts:        3,
+				Type:             "forking",
+				Result:           "exit-code",
+				WorkingDirectory: "/var/www",
 			},
 		},
 	}
@@ -274,14 +283,23 @@ func TestCheckServicesEvidence(t *testing.T) {
 	}
 
 	expected := map[string]any{
-		"name":           "nginx.service",
-		"description":    "Web server",
-		"state":          "failed",
-		"sub_state":      "failed",
-		"enabled":        true,
-		"active_since":   "2026-10-31T10:00:00Z",
-		"main_pid":       1234,
-		"memory_current": "1048576",
+		"name":              "nginx.service",
+		"description":       "Web server",
+		"state":             "failed",
+		"sub_state":         "failed",
+		"enabled":           true,
+		"active_since":      "2026-10-31T10:00:00Z",
+		"main_pid":          1234,
+		"memory_current":    "1048576",
+		"load_state":        "loaded",
+		"unit_file_state":   "enabled",
+		"user":              "www-data",
+		"fragment_path":     "/usr/lib/systemd/system/nginx.service",
+		"restart":           "on-failure",
+		"n_restarts":        3,
+		"type":              "forking",
+		"result":            "exit-code",
+		"working_directory": "/var/www",
 	}
 
 	for key, want := range expected {
@@ -376,5 +394,66 @@ func TestCheckServicesFailedAndCollectionError(t *testing.T) {
 	if criticalCount != 1 || warningCount != 1 {
 		t.Errorf("expected 1 critical and 1 warning; got %d critical and %d warning",
 			criticalCount, warningCount)
+	}
+}
+
+func TestCheckServicesRestartLoop(t *testing.T) {
+	tests := []struct {
+		name     string
+		service  inventory.ServiceInfo
+		wantWarn bool
+	}{
+		{
+			name: "active restart loop",
+			service: inventory.ServiceInfo{
+				Name: "example.service", State: "activating",
+				SubState: "auto-restart", NRestarts: 5,
+			},
+			wantWarn: true,
+		},
+		{
+			name: "historical restart only",
+			service: inventory.ServiceInfo{
+				Name: "snapd.service", State: "active",
+				SubState: "running", NRestarts: 1,
+			},
+			wantWarn: false,
+		},
+		{
+			name: "inactive service",
+			service: inventory.ServiceInfo{
+				Name: "example.service", State: "inactive",
+				SubState: "dead", NRestarts: 5,
+			},
+			wantWarn: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := NewReport()
+			inv := &inventory.Inventory{
+				Services: []inventory.ServiceInfo{tt.service},
+			}
+
+			checkServices(&r, inv)
+
+			warningCount := 0
+			for _, f := range r.Findings {
+				if f.ID == "SVC002" && f.Status == StatusWarning {
+					warningCount++
+					if f.Asset != tt.service.Name {
+						t.Errorf("unexpected asset: %q", f.Asset)
+					}
+				}
+			}
+
+			if tt.wantWarn && warningCount != 1 {
+				t.Errorf("expected one restart warning, got %d", warningCount)
+			}
+			if !tt.wantWarn && warningCount != 0 {
+				t.Errorf("expected no restart warning, got %d", warningCount)
+			}
+		})
 	}
 }
