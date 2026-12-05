@@ -9,10 +9,9 @@ import (
 )
 
 func RunHostChecks() Report {
-	report := NewReport()
-
 	inv, err := inventory.Collect()
 	if err != nil {
+		report := NewReport()
 		report.Add(Finding{
 			ID:       "HOST001",
 			Category: "host",
@@ -25,6 +24,25 @@ func RunHostChecks() Report {
 		return report
 	}
 
+	return RunHostChecksWithInventory(inv)
+}
+
+// RunHostChecksWithInventory evaluates host health using an existing inventory snapshot.
+func RunHostChecksWithInventory(inv *inventory.Inventory) Report {
+	report := NewReport()
+
+	if inv == nil {
+		report.Add(Finding{
+			ID:             "HOST001",
+			Category:       "host",
+			Status:         StatusError,
+			Severity:       "high",
+			Message:        "Host inventory is unavailable.",
+			Recommendation: "Collect infrastructure inventory before running host checks.",
+		})
+		return report
+	}
+
 	checkRootDisk(&report, inv)
 	checkMemory(&report)
 	checkServices(&report, inv)
@@ -33,6 +51,7 @@ func RunHostChecks() Report {
 
 	return report
 }
+
 func checkRootDisk(report *Report, inv *inventory.Inventory) {
 	var root *inventory.DiskInfo
 

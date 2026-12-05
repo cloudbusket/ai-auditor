@@ -16,6 +16,7 @@ import (
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/cloud"
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/inventory"
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/remediation"
+	"github.com/cloudbusket/ai-auditor/audit-engine/internal/serviceassessment"
 	"github.com/shirou/gopsutil/v3/cpu"
 	"github.com/shirou/gopsutil/v3/mem"
 )
@@ -259,11 +260,14 @@ func overviewHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	report := checks.RunHostChecks()
+	report := checks.RunHostChecksWithInventory(inv)
+
+	serviceAssessments := serviceassessment.AssessServices(inv.Services)
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"inventory": inv,
-		"checks":    report,
+		"inventory":           inv,
+		"checks":              report,
+		"service_assessments": serviceAssessments,
 	})
 }
 
@@ -1615,6 +1619,87 @@ async function refreshMetrics() {
     setBar("memoryBar", data.memory_percent);
 }
 
+
+function renderServiceAssessments(assessments) {
+    const services = Array.isArray(assessments) ? assessments : [];
+
+    const relevant = services.filter(function(s) {
+        return ["application", "infrastructure", "monitoring"]
+            .includes(s.classification);
+    });
+
+    const critical = services.filter(function(s) {
+        return s.health === "critical";
+    });
+
+    const warnings = services.filter(function(s) {
+        return s.health === "warning";
+    });
+
+    const healthy = relevant.filter(function(s) {
+        return s.health === "healthy";
+    });
+
+    const otherRelevant = relevant.filter(function(s) {
+        return !["healthy", "warning", "critical"].includes(s.health);
+    });
+
+    const unclassified = services.filter(function(s) {
+        return s.classification === "unknown" &&
+            !["critical", "warning"].includes(s.health);
+    });
+
+    const operatingSystem = services.filter(function(s) {
+        return s.classification === "operating_system" &&
+            !["critical", "warning"].includes(s.health);
+    });
+
+    function table(items) {
+        return renderTable(
+            ["Service", "Category", "State", "Sub-state", "Health", "Enabled", "Review"],
+            items.map(function(s) {
+                return [
+                    s.name || "--",
+                    s.classification || "--",
+                    s.state || "--",
+                    s.sub_state || "--",
+                    s.health || "--",
+                    s.enabled ? "Yes" : "No",
+                    s.review_required ? "Required" : "--"
+                ];
+            })
+        );
+    }
+
+    let html = "";
+
+    html += "<h3>Healthy relevant services (" + healthy.length + ")</h3>";
+    html += table(healthy);
+
+    html += "<h3>Warnings (" + warnings.length + ")</h3>";
+    html += table(warnings);
+
+    html += "<h3>Critical services (" + critical.length + ")</h3>";
+    html += table(critical);
+
+    html += "<details><summary>Other relevant services (" +
+        otherRelevant.length + ")</summary>";
+    html += table(otherRelevant);
+    html += "</details>";
+
+    html += "<details><summary>Unclassified services (" +
+        unclassified.length + ")</summary>";
+    html += table(unclassified);
+    html += "</details>";
+
+    html += "<details><summary>Operating-system services (" +
+        operatingSystem.length + ")</summary>";
+    html += table(operatingSystem);
+    html += "</details>";
+
+    return html;
+}
+
 async function refreshOverview() {
     const data = await getJSON("/api/overview");
 
@@ -1652,17 +1737,8 @@ async function refreshOverview() {
         })
     );
 
-    document.getElementById("services").innerHTML = renderTable(
-        ["Service", "State", "Sub-state", "Enabled"],
-        (inv.services || []).map(function(s) {
-            return [
-                s.name,
-                s.state,
-                s.sub_state,
-                s.enabled ? "Yes" : "No"
-            ];
-        })
-    );
+    document.getElementById("services").innerHTML =
+        renderServiceAssessments(data.service_assessments || []);
 
     const docker = inv.docker;
 
