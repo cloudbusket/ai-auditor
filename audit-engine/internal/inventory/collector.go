@@ -37,39 +37,80 @@ func Collect() (*Inventory, error) {
 	// cluster must not prevent the host audit from completing.
 	client, k8sInv, err := k8sinventory.NewClient()
 
-	if k8sInv != nil {
-		inv.Kubernetes = k8sInv
+	if k8sInv == nil {
+		k8sInv = &k8sinventory.Inventory{}
 	}
+	inv.Kubernetes = k8sInv
+
+	initializeKubernetesCollectionStatus(k8sInv)
 
 	if err != nil {
-		if inv.Kubernetes == nil {
-			inv.Kubernetes = &k8sinventory.Inventory{}
-		}
-		inv.Kubernetes.CollectionErrors = append(
-			inv.Kubernetes.CollectionErrors,
-			err.Error(),
-		)
+		k8sInv.CollectionErrors = append(k8sInv.CollectionErrors, err.Error())
+		return inv, nil
 	}
 
-	if client != nil && inv.Kubernetes != nil && inv.Kubernetes.Connected {
-		k8sCollectors := []func(*k8sinventory.Client, *k8sinventory.Inventory) error{
-			k8sinventory.CollectNodes,
-			k8sinventory.CollectNamespaces,
-			k8sinventory.CollectPods,
-			k8sinventory.CollectDeployments,
-			k8sinventory.CollectServices,
-			k8sinventory.CollectStorage,
-		}
-
-		for _, collect := range k8sCollectors {
-			if err := collect(client, inv.Kubernetes); err != nil {
-				inv.Kubernetes.CollectionErrors = append(
-					inv.Kubernetes.CollectionErrors,
-					err.Error(),
-				)
-			}
-		}
+	if client == nil || !k8sInv.Connected {
+		return inv, nil
 	}
+
+	collectKubernetesResources(client, k8sInv)
 
 	return inv, nil
+}
+
+func initializeKubernetesCollectionStatus(inv *k8sinventory.Inventory) {
+	resources := []string{
+		"nodes",
+		"namespaces",
+		"pods",
+		"deployments",
+		"services",
+		"persistent_volumes",
+		"storage_classes",
+	}
+
+	inv.CollectionStatus = make(map[string]k8sinventory.CollectionResult, len(resources))
+
+	for _, resource := range resources {
+		inv.CollectionStatus[resource] = k8sinventory.CollectionResult{
+			Status: k8sinventory.CollectionNotAttempted,
+		}
+	}
+}
+
+func collectKubernetesResources(client *k8sinventory.Client, inv *k8sinventory.Inventory) {
+	type namedCollector struct {
+		resource string
+		collect  func(*k8sinventory.Client, *k8sinventory.Inventory) error
+	}
+
+	collectors := []namedCollector{
+		{"nodes", k8sinventory.CollectNodes},
+		{"namespaces", k8sinventory.CollectNamespaces},
+		{"pods", k8sinventory.CollectPods},
+		{"deployments", k8sinventory.CollectDeployments},
+		{"services", k8sinventory.CollectServices},
+		{"persistent_volumes", k8sinventory.CollectPersistentVolumes},
+		{"storage_classes", k8sinventory.CollectStorageClasses},
+	}
+
+	if inv.CollectionStatus == nil {
+		initializeKubernetesCollectionStatus(inv)
+	}
+
+	for _, collector := range collectors {
+		collectErr := collector.collect(client, inv)
+
+		result := k8sinventory.CollectionResult{
+			Status: k8sinventory.CollectionSuccess,
+		}
+
+		if collectErr != nil {
+			result.Status = k8sinventory.CollectionFailed
+			result.Error = collectErr.Error()
+			inv.CollectionErrors = append(inv.CollectionErrors, collectErr.Error())
+		}
+
+		inv.CollectionStatus[collector.resource] = result
+	}
 }

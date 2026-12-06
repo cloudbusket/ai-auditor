@@ -247,3 +247,156 @@ func TestCheckKubernetesIncompleteInventoryDoesNotReportCleanResults(t *testing.
 		}
 	}
 }
+
+func kubernetesCollectionStatus() map[string]k8sinventory.CollectionResult {
+	return map[string]k8sinventory.CollectionResult{
+		"nodes":              {Status: k8sinventory.CollectionSuccess},
+		"namespaces":         {Status: k8sinventory.CollectionSuccess},
+		"pods":               {Status: k8sinventory.CollectionSuccess},
+		"deployments":        {Status: k8sinventory.CollectionSuccess},
+		"services":           {Status: k8sinventory.CollectionSuccess},
+		"persistent_volumes": {Status: k8sinventory.CollectionSuccess},
+		"storage_classes":    {Status: k8sinventory.CollectionSuccess},
+	}
+}
+
+func TestCheckKubernetesPassesWhenUnrelatedResourceCollectionFails(t *testing.T) {
+	r := NewReport()
+	inv := kubernetesTestInventory()
+
+	status := kubernetesCollectionStatus()
+	status["storage_classes"] = k8sinventory.CollectionResult{
+		Status: k8sinventory.CollectionFailed,
+		Error:  "storage API unavailable",
+	}
+	inv.Kubernetes.CollectionStatus = status
+	inv.Kubernetes.CollectionErrors = []string{"storage API unavailable"}
+
+	checkKubernetes(&r, inv)
+
+	for _, id := range []string{"K8S003", "K8S004", "K8S005"} {
+		f := findKubernetesFinding(t, r, id)
+		if f.Status != StatusPass {
+			t.Errorf("%s should pass because pod collection succeeded, got %q", id, f.Status)
+		}
+	}
+
+	collection := findKubernetesFinding(t, r, "K8S002")
+	if collection.Status != StatusWarning {
+		t.Errorf("expected K8S002 warning, got %q", collection.Status)
+	}
+}
+
+func TestCheckKubernetesFailedPodCollectionSuppressesPodPassesOnly(t *testing.T) {
+	r := NewReport()
+	inv := kubernetesTestInventory()
+
+	status := kubernetesCollectionStatus()
+	status["pods"] = k8sinventory.CollectionResult{
+		Status: k8sinventory.CollectionFailed,
+		Error:  "unable to list pods",
+	}
+	inv.Kubernetes.CollectionStatus = status
+	inv.Kubernetes.CollectionErrors = []string{"unable to list pods"}
+
+	checkKubernetes(&r, inv)
+
+	for _, id := range []string{"K8S003", "K8S004", "K8S005"} {
+		for _, finding := range r.Findings {
+			if finding.ID == id && finding.Status == StatusPass {
+				t.Errorf("%s must not pass when pod collection failed", id)
+			}
+		}
+	}
+
+	for _, id := range []string{"K8S006", "K8S007"} {
+		f := findKubernetesFinding(t, r, id)
+		if f.Status != StatusPass {
+			t.Errorf("%s should pass because its resource collection succeeded, got %q", id, f.Status)
+		}
+	}
+}
+
+func TestCheckKubernetesRetainsObservedFailedPodWhenPodCollectionFails(t *testing.T) {
+	r := NewReport()
+	inv := kubernetesTestInventory()
+
+	status := kubernetesCollectionStatus()
+	status["pods"] = k8sinventory.CollectionResult{
+		Status: k8sinventory.CollectionFailed,
+		Error:  "partial pod collection",
+	}
+	inv.Kubernetes.CollectionStatus = status
+	inv.Kubernetes.Pods = []k8sinventory.Pod{
+		{
+			Name:      "api",
+			Namespace: "production",
+			Phase:     "Failed",
+		},
+	}
+
+	checkKubernetes(&r, inv)
+
+	f := findKubernetesFinding(t, r, "K8S003")
+	if f.Status != StatusCritical {
+		t.Errorf("expected observed failed pod to remain critical, got %q", f.Status)
+	}
+
+	for _, id := range []string{"K8S004", "K8S005"} {
+		for _, finding := range r.Findings {
+			if finding.ID == id && finding.Status == StatusPass {
+				t.Errorf("%s must not pass when pod collection failed", id)
+			}
+		}
+	}
+}
+
+func TestCheckKubernetesMissingCollectionStatusIsIncomplete(t *testing.T) {
+	r := NewReport()
+	inv := kubernetesTestInventory()
+
+	status := kubernetesCollectionStatus()
+	delete(status, "storage_classes")
+	inv.Kubernetes.CollectionStatus = status
+
+	checkKubernetes(&r, inv)
+
+	f := findKubernetesFinding(t, r, "K8S002")
+	if f.Status != StatusWarning {
+		t.Fatalf("expected warning for missing collection status, got %q", f.Status)
+	}
+
+	unknown, ok := f.Evidence["unknown_resources"].(map[string]string)
+	if !ok {
+		t.Fatalf("expected unknown_resources evidence, got %T", f.Evidence["unknown_resources"])
+	}
+	if unknown["storage_classes"] != "missing status entry" {
+		t.Errorf("unexpected missing status evidence: %v", unknown)
+	}
+}
+
+func TestCheckKubernetesUnknownCollectionStatusIsIncomplete(t *testing.T) {
+	r := NewReport()
+	inv := kubernetesTestInventory()
+
+	status := kubernetesCollectionStatus()
+	status["pods"] = k8sinventory.CollectionResult{
+		Status: "unknown",
+	}
+	inv.Kubernetes.CollectionStatus = status
+
+	checkKubernetes(&r, inv)
+
+	f := findKubernetesFinding(t, r, "K8S002")
+	if f.Status != StatusWarning {
+		t.Fatalf("expected warning for unknown collection status, got %q", f.Status)
+	}
+
+	unknown, ok := f.Evidence["unknown_resources"].(map[string]string)
+	if !ok {
+		t.Fatalf("expected unknown_resources evidence, got %T", f.Evidence["unknown_resources"])
+	}
+	if unknown["pods"] != `unrecognized status: "unknown"` {
+		t.Errorf("unexpected unknown status evidence: %v", unknown)
+	}
+}

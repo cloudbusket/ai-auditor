@@ -84,16 +84,98 @@ func checkKubernetes(report *Report, inv *inventory.Inventory) {
 	checkKubernetesServices(report, k8s)
 }
 
+// kubernetesResourceCollected determines whether a specific resource was
+// successfully collected. Inventories created before per-resource status
+// tracking retain the legacy CollectionErrors behaviour.
+func kubernetesResourceCollected(k8s *k8sinventory.Inventory, resource string) bool {
+	if k8s == nil {
+		return false
+	}
+
+	if k8s.CollectionStatus == nil {
+		return len(k8s.CollectionErrors) == 0
+	}
+
+	result, ok := k8s.CollectionStatus[resource]
+	return ok && result.Status == k8sinventory.CollectionSuccess
+}
+
 func checkKubernetesCollection(report *Report, k8s *k8sinventory.Inventory) {
-	if len(k8s.CollectionErrors) == 0 {
+	if k8s.CollectionStatus == nil {
+		if len(k8s.CollectionErrors) == 0 {
+			report.Add(Finding{
+				ID:          "K8S002",
+				Category:    "kubernetes",
+				Asset:       "cluster inventory",
+				Status:      StatusPass,
+				Severity:    "info",
+				Message:     "Kubernetes inventory collection completed without reported errors.",
+				Description: "The configured Kubernetes collectors did not report collection errors.",
+			})
+			return
+		}
+
+		report.Add(Finding{
+			ID:             "K8S002",
+			Category:       "kubernetes",
+			Asset:          "cluster inventory",
+			Status:         StatusWarning,
+			Severity:       "medium",
+			Message:        fmt.Sprintf("Kubernetes inventory collection reported %d error(s).", len(k8s.CollectionErrors)),
+			Description:    "Some Kubernetes resources may be missing from this assessment. Missing resources must not be interpreted as proof that no security issues exist.",
+			Recommendation: "Review the collection errors and verify that the auditor's Kubernetes identity has the required read-only permissions.",
+			Evidence: map[string]any{
+				"collection_errors": k8s.CollectionErrors,
+			},
+		})
+		return
+	}
+
+	expectedResources := []string{
+		"nodes",
+		"namespaces",
+		"pods",
+		"deployments",
+		"services",
+		"persistent_volumes",
+		"storage_classes",
+	}
+
+	failed := make(map[string]string)
+	notAttempted := make([]string, 0)
+	unknown := make(map[string]string)
+
+	for _, resource := range expectedResources {
+		result, ok := k8s.CollectionStatus[resource]
+		if !ok {
+			unknown[resource] = "missing status entry"
+			continue
+		}
+
+		switch result.Status {
+		case k8sinventory.CollectionSuccess:
+			// Successfully collected.
+		case k8sinventory.CollectionFailed:
+			failed[resource] = result.Error
+		case k8sinventory.CollectionNotAttempted:
+			notAttempted = append(notAttempted, resource)
+		default:
+			unknown[resource] = fmt.Sprintf("unrecognized status: %q", result.Status)
+		}
+	}
+
+	if len(failed) == 0 && len(notAttempted) == 0 && len(unknown) == 0 {
 		report.Add(Finding{
 			ID:          "K8S002",
 			Category:    "kubernetes",
 			Asset:       "cluster inventory",
 			Status:      StatusPass,
 			Severity:    "info",
-			Message:     "Kubernetes inventory collection completed without reported errors.",
-			Description: "The configured Kubernetes collectors did not report collection errors.",
+			Message:     "Kubernetes inventory collection completed successfully for all tracked resources.",
+			Description: "All expected Kubernetes resource collectors completed without errors.",
+			Evidence: map[string]any{
+				"collection_status": k8s.CollectionStatus,
+			},
 		})
 		return
 	}
@@ -104,10 +186,14 @@ func checkKubernetesCollection(report *Report, k8s *k8sinventory.Inventory) {
 		Asset:          "cluster inventory",
 		Status:         StatusWarning,
 		Severity:       "medium",
-		Message:        fmt.Sprintf("Kubernetes inventory collection reported %d error(s).", len(k8s.CollectionErrors)),
-		Description:    "Some Kubernetes resources may be missing from this assessment. Missing resources must not be interpreted as proof that no security issues exist.",
-		Recommendation: "Review the collection errors and verify that the auditor's Kubernetes identity has the required read-only permissions.",
+		Message:        fmt.Sprintf("Kubernetes inventory collection is incomplete: %d failed resource(s), %d not attempted, %d unknown.", len(failed), len(notAttempted), len(unknown)),
+		Description:    "Some Kubernetes resources may be missing from this assessment. Missing or unrecognized collection statuses must not be interpreted as proof that no security issues exist.",
+		Recommendation: "Review the resource collection errors and verify that the auditor's Kubernetes identity has the required read-only permissions.",
 		Evidence: map[string]any{
+			"failed_resources":  failed,
+			"not_attempted":     notAttempted,
+			"unknown_resources": unknown,
+			"collection_status": k8s.CollectionStatus,
 			"collection_errors": k8s.CollectionErrors,
 		},
 	})
@@ -184,7 +270,11 @@ func checkKubernetesPods(report *Report, k8s *k8sinventory.Inventory) {
 		}
 	}
 
-	if failed == 0 && len(k8s.CollectionErrors) == 0 {
+	if !kubernetesResourceCollected(k8s, "pods") {
+		return
+	}
+
+	if failed == 0 {
 		report.Add(Finding{
 			ID:       "K8S003",
 			Category: "kubernetes",
@@ -199,7 +289,7 @@ func checkKubernetesPods(report *Report, k8s *k8sinventory.Inventory) {
 		})
 	}
 
-	if pending == 0 && len(k8s.CollectionErrors) == 0 {
+	if pending == 0 {
 		report.Add(Finding{
 			ID:       "K8S004",
 			Category: "kubernetes",
@@ -214,7 +304,7 @@ func checkKubernetesPods(report *Report, k8s *k8sinventory.Inventory) {
 		})
 	}
 
-	if highRestarts == 0 && len(k8s.CollectionErrors) == 0 {
+	if highRestarts == 0 {
 		report.Add(Finding{
 			ID:       "K8S005",
 			Category: "kubernetes",
@@ -264,7 +354,7 @@ func checkKubernetesDeployments(report *Report, k8s *k8sinventory.Inventory) {
 		})
 	}
 
-	if underReplicated == 0 && len(k8s.CollectionErrors) == 0 {
+	if underReplicated == 0 && kubernetesResourceCollected(k8s, "deployments") {
 		report.Add(Finding{
 			ID:       "K8S006",
 			Category: "kubernetes",
@@ -324,7 +414,7 @@ func checkKubernetesServices(report *Report, k8s *k8sinventory.Inventory) {
 		})
 	}
 
-	if exposed == 0 && len(k8s.CollectionErrors) == 0 {
+	if exposed == 0 && kubernetesResourceCollected(k8s, "services") {
 		report.Add(Finding{
 			ID:       "K8S007",
 			Category: "kubernetes",

@@ -2,6 +2,17 @@ package kubernetes
 
 import "time"
 
+type CollectionResult struct {
+	Status string `json:"status"`
+	Error  string `json:"error,omitempty"`
+}
+
+const (
+	CollectionSuccess      = "success"
+	CollectionFailed       = "failed"
+	CollectionNotAttempted = "not_attempted"
+)
+
 type Inventory struct {
 	Configured      bool      `json:"configured"`
 	Connected       bool      `json:"connected"`
@@ -18,7 +29,9 @@ type Inventory struct {
 	Services          []Service          `json:"services,omitempty"`
 	PersistentVolumes []PersistentVolume `json:"persistent_volumes,omitempty"`
 	StorageClasses    []StorageClass     `json:"storage_classes,omitempty"`
-	CollectionErrors  []string           `json:"collection_errors,omitempty"`
+
+	CollectionStatus map[string]CollectionResult `json:"collection_status,omitempty"`
+	CollectionErrors []string                    `json:"collection_errors,omitempty"`
 }
 
 type Node struct {
