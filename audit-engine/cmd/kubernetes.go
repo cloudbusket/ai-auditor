@@ -3,24 +3,43 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/checks"
+	"github.com/cloudbusket/ai-auditor/audit-engine/internal/reporting"
 	"github.com/spf13/cobra"
 )
 
-var kubernetesFormat string
+var (
+	kubernetesFormat     string
+	kubernetesOutputHTML string
+)
 
 var kubernetesCmd = &cobra.Command{
 	Use:   "kubernetes",
 	Short: "Run Kubernetes security and health checks",
 	Long:  "Collect Kubernetes cluster inventory and run read-only Kubernetes security checks.",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		report := checks.RunKubernetesChecks()
+		format := strings.ToLower(strings.TrimSpace(kubernetesFormat))
+		if format != "json" && format != "text" {
+			return fmt.Errorf("unsupported format %q: use json or text", kubernetesFormat)
+		}
 
+		report, inventory := checks.RunKubernetesChecksWithInventory()
 		report.Normalize()
 
-		switch strings.ToLower(kubernetesFormat) {
+		if strings.TrimSpace(kubernetesOutputHTML) != "" {
+			htmlReport, err := reporting.RenderKubernetesHTML(report, inventory)
+			if err != nil {
+				return fmt.Errorf("generate Kubernetes HTML report: %w", err)
+			}
+			if err := os.WriteFile(kubernetesOutputHTML, htmlReport, 0600); err != nil {
+				return fmt.Errorf("write Kubernetes HTML report %q: %w", kubernetesOutputHTML, err)
+			}
+			fmt.Fprintf(cmd.ErrOrStderr(), "Kubernetes HTML report saved: %s\n", kubernetesOutputHTML)
+		}
+		switch format {
 		case "json":
 			enc := json.NewEncoder(cmd.OutOrStdout())
 			enc.SetIndent("", "  ")
@@ -70,6 +89,13 @@ func init() {
 		"format",
 		"text",
 		"Output format: text or json",
+	)
+
+	kubernetesCmd.Flags().StringVar(
+		&kubernetesOutputHTML,
+		"output-html",
+		"",
+		"Write a standalone Kubernetes HTML audit report to this file",
 	)
 
 	rootCmd.AddCommand(kubernetesCmd)

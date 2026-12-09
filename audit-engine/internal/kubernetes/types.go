@@ -35,13 +35,51 @@ type Inventory struct {
 }
 
 type Node struct {
-	Name            string `json:"name"`
-	Status          string `json:"status"`
-	KubeletVersion  string `json:"kubelet_version,omitempty"`
-	OperatingSystem string `json:"operating_system,omitempty"`
-	Architecture    string `json:"architecture,omitempty"`
-	Ready           bool   `json:"ready"`
-	Unschedulable   bool   `json:"unschedulable"`
+	Name            string        `json:"name"`
+	Status          string        `json:"status"`
+	KubeletVersion  string        `json:"kubelet_version,omitempty"`
+	OperatingSystem string        `json:"operating_system,omitempty"`
+	Architecture    string        `json:"architecture,omitempty"`
+	Ready           bool          `json:"ready"`
+	Unschedulable   bool          `json:"unschedulable"`
+	Capacity        NodeResources `json:"capacity"`
+	Allocatable     NodeResources `json:"allocatable"`
+}
+
+// NodeResources represents CPU and memory quantities reported by the
+// Kubernetes Node API. CPU is measured in millicores and memory in bytes.
+type NodeResources struct {
+	CPUMilli    int64 `json:"cpu_milli"`
+	CPUSet      bool  `json:"cpu_set"`
+	MemoryBytes int64 `json:"memory_bytes"`
+	MemorySet   bool  `json:"memory_set"`
+}
+
+// ResourceValues stores configured container requests and limits.
+// CPU is measured in millicores and memory in bytes. The Set fields
+// distinguish an absent quantity from an explicitly configured zero.
+type ResourceValues struct {
+	CPURequestMilli    int64 `json:"cpu_request_milli"`
+	CPURequestSet      bool  `json:"cpu_request_set"`
+	CPULimitMilli      int64 `json:"cpu_limit_milli"`
+	CPULimitSet        bool  `json:"cpu_limit_set"`
+	MemoryRequestBytes int64 `json:"memory_request_bytes"`
+	MemoryRequestSet   bool  `json:"memory_request_set"`
+	MemoryLimitBytes   int64 `json:"memory_limit_bytes"`
+	MemoryLimitSet     bool  `json:"memory_limit_set"`
+}
+
+// ContainerResource preserves resource configuration for each pod container.
+// Init identifies an init container; its scheduling semantics differ from
+// regular containers and will be handled separately by the analyzer.
+type ContainerResource struct {
+	Name            string                    `json:"name"`
+	Init            bool                      `json:"init"`
+	Resources       ResourceValues            `json:"resources"`
+	Restartable     bool                      `json:"restartable"`
+	SecurityContext *ContainerSecurityContext `json:"security_context,omitempty"`
+	Mounts          []ContainerMount          `json:"mounts,omitempty"`
+	RuntimeUser     *RuntimeUser              `json:"runtime_user,omitempty"`
 }
 
 type Namespace struct {
@@ -49,14 +87,75 @@ type Namespace struct {
 	Status string `json:"status"`
 }
 
+// SeccompProfile records the configured Linux seccomp profile.
+type SeccompProfile struct {
+	Type             string `json:"type"`
+	LocalhostProfile string `json:"localhost_profile,omitempty"`
+}
+
+// PodSecurityContext records security settings configured at pod level.
+// Pointer fields preserve the distinction between unset and explicitly set.
+type PodSecurityContext struct {
+	RunAsUser    *int64          `json:"run_as_user,omitempty"`
+	RunAsGroup   *int64          `json:"run_as_group,omitempty"`
+	RunAsNonRoot *bool           `json:"run_as_non_root,omitempty"`
+	FSGroup      *int64          `json:"fs_group,omitempty"`
+	Seccomp      *SeccompProfile `json:"seccomp,omitempty"`
+}
+
+// ContainerSecurityContext records security settings configured per container.
+type ContainerSecurityContext struct {
+	Privileged               *bool           `json:"privileged,omitempty"`
+	AllowPrivilegeEscalation *bool           `json:"allow_privilege_escalation,omitempty"`
+	RunAsUser                *int64          `json:"run_as_user,omitempty"`
+	RunAsGroup               *int64          `json:"run_as_group,omitempty"`
+	RunAsNonRoot             *bool           `json:"run_as_non_root,omitempty"`
+	ReadOnlyRootFilesystem   *bool           `json:"read_only_root_filesystem,omitempty"`
+	CapabilitiesAdd          []string        `json:"capabilities_add,omitempty"`
+	CapabilitiesDrop         []string        `json:"capabilities_drop,omitempty"`
+	Seccomp                  *SeccompProfile `json:"seccomp,omitempty"`
+}
+
+// HostPathVolume describes a pod volume backed by a path on the node.
+type HostPathVolume struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+	Type string `json:"type,omitempty"`
+}
+
+// ContainerMount records a container's mount of a pod volume.
+type ContainerMount struct {
+	VolumeName string `json:"volume_name"`
+	MountPath  string `json:"mount_path"`
+	ReadOnly   bool   `json:"read_only"`
+}
+
+// RuntimeUser records user identity reported by the container runtime.
+type RuntimeUser struct {
+	UID                int64   `json:"uid"`
+	GID                int64   `json:"gid"`
+	SupplementalGroups []int64 `json:"supplemental_groups,omitempty"`
+}
+
+// Pod retains observed pod configuration separately from runtime utilization.
 type Pod struct {
-	Name            string `json:"name"`
-	Namespace       string `json:"namespace"`
-	Phase           string `json:"phase"`
-	NodeName        string `json:"node_name,omitempty"`
-	ReadyContainers int32  `json:"ready_containers"`
-	TotalContainers int32  `json:"total_containers"`
-	RestartCount    int32  `json:"restart_count"`
+	Name                         string              `json:"name"`
+	Namespace                    string              `json:"namespace"`
+	Phase                        string              `json:"phase"`
+	NodeName                     string              `json:"node_name,omitempty"`
+	ReadyContainers              int32               `json:"ready_containers"`
+	TotalContainers              int32               `json:"total_containers"`
+	RestartCount                 int32               `json:"restart_count"`
+	Overhead                     ResourceValues      `json:"overhead"`
+	Containers                   []ContainerResource `json:"containers,omitempty"`
+	HostNetwork                  bool                `json:"host_network"`
+	HostPID                      bool                `json:"host_pid"`
+	HostIPC                      bool                `json:"host_ipc"`
+	ShareProcessNamespace        *bool               `json:"share_process_namespace,omitempty"`
+	ServiceAccountName           string              `json:"service_account_name,omitempty"`
+	AutomountServiceAccountToken *bool               `json:"automount_service_account_token,omitempty"`
+	SecurityContext              *PodSecurityContext `json:"security_context,omitempty"`
+	HostPathVolumes              []HostPathVolume    `json:"host_path_volumes,omitempty"`
 }
 
 type Deployment struct {

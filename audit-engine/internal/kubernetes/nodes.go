@@ -51,9 +51,29 @@ func CollectNodes(client *Client, inv *Inventory) error {
 			Architecture:    item.Status.NodeInfo.Architecture,
 			Ready:           ready,
 			Unschedulable:   item.Spec.Unschedulable,
+			Capacity:        nodeResources(item.Status.Capacity),
+			Allocatable:     nodeResources(item.Status.Allocatable),
 		})
 	}
 
 	inv.CollectedAt = time.Now().UTC()
 	return nil
+}
+
+// nodeResources converts Kubernetes CPU and memory quantities into stable
+// numeric units while preserving whether each quantity was reported.
+func nodeResources(resources corev1.ResourceList) NodeResources {
+	result := NodeResources{}
+
+	if quantity, ok := resources[corev1.ResourceCPU]; ok {
+		result.CPUMilli = quantity.MilliValue()
+		result.CPUSet = true
+	}
+
+	if quantity, ok := resources[corev1.ResourceMemory]; ok {
+		result.MemoryBytes = quantity.Value()
+		result.MemorySet = true
+	}
+
+	return result
 }

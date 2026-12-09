@@ -109,6 +109,16 @@ func TestDashboardPageIncludesRequiredJavaScriptHandlers(t *testing.T) {
 	page := rec.Body.String()
 
 	required := []string{
+		`Node Capacity and Allocatable Resources`,
+		`Container Resource Configuration`,
+		`Collection Status`,
+		`Metrics API integration is pending`,
+		`Live Kubernetes CPU/memory utilization:`,
+		`renderKubernetesOverview(inv.kubernetes)`,
+		`function formatKubernetesMemory(bytes, configured)`,
+		`function formatKubernetesCPU(milli, configured)`,
+		`function renderKubernetesOverview(k8s)`,
+		`id="kubernetesOverview"`,
 		`async function refreshAll()`,
 		`async function runScan()`,
 		`onclick="refreshAll()"`,

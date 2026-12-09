@@ -886,6 +886,11 @@ dl.evidence-list {
 </section>
 
 <section class="panel">
+    <h2>Kubernetes Cluster</h2>
+    <div id="kubernetesOverview" class="muted">Checking Kubernetes availability...</div>
+</section>
+
+<section class="panel">
     <h2>Security and Health Checks</h2>
     <div id="checks">Loading...</div>
 </section>
@@ -1700,12 +1705,256 @@ function renderServiceAssessments(assessments) {
     return html;
 }
 
+function formatKubernetesCPU(milli, configured) {
+    if (!configured) return "Not configured";
+    return (Number(milli || 0) / 1000).toFixed(3) + " cores";
+}
+
+function formatKubernetesMemory(bytes, configured) {
+    if (!configured) return "Not configured";
+    return (Number(bytes || 0) / (1024 * 1024 * 1024)).toFixed(2) + " GiB";
+}
+
+function renderKubernetesOverview(k8s) {
+    const container = document.getElementById("kubernetesOverview");
+
+    if (!k8s || !k8s.configured) {
+        container.innerHTML =
+            "<p class='muted'>Kubernetes is not configured for this auditor environment.</p>";
+        return;
+    }
+
+    if (!k8s.connected) {
+        container.innerHTML =
+            "<p><b>Connection:</b> Disconnected</p>" +
+            "<p class='muted'>" + safe(k8s.error || "Kubernetes API connection is unavailable.") + "</p>";
+        return;
+    }
+
+    const nodes = Array.isArray(k8s.nodes) ? k8s.nodes : [];
+    const pods = Array.isArray(k8s.pods) ? k8s.pods : [];
+    const deployments = Array.isArray(k8s.deployments) ? k8s.deployments : [];
+    const collection = k8s.collection_status || {};
+
+    let readyNodes = 0;
+    let unschedulableNodes = 0;
+    let capacityCPU = 0;
+    let allocatableCPU = 0;
+    let capacityMemory = 0;
+    let allocatableMemory = 0;
+    let capacityCPUSet = 0;
+    let allocatableCPUSet = 0;
+    let capacityMemorySet = 0;
+    let allocatableMemorySet = 0;
+
+    nodes.forEach(function(node) {
+        if (node.ready) readyNodes++;
+        if (node.unschedulable) unschedulableNodes++;
+
+        const capacity = node.capacity || {};
+        const allocatable = node.allocatable || {};
+
+        if (capacity.cpu_set) {
+            capacityCPU += Number(capacity.cpu_milli || 0);
+            capacityCPUSet++;
+        }
+        if (allocatable.cpu_set) {
+            allocatableCPU += Number(allocatable.cpu_milli || 0);
+            allocatableCPUSet++;
+        }
+        if (capacity.memory_set) {
+            capacityMemory += Number(capacity.memory_bytes || 0);
+            capacityMemorySet++;
+        }
+        if (allocatable.memory_set) {
+            allocatableMemory += Number(allocatable.memory_bytes || 0);
+            allocatableMemorySet++;
+        }
+    });
+
+    const podPhases = {};
+    let readyContainers = 0;
+    let totalContainers = 0;
+    let restarts = 0;
+    let configuredContainers = 0;
+    let missingCPURequests = 0;
+    let missingCPULimits = 0;
+    let missingMemoryRequests = 0;
+    let missingMemoryLimits = 0;
+    const containerRows = [];
+
+    pods.forEach(function(pod) {
+        const phase = pod.phase || "Unknown";
+        podPhases[phase] = (podPhases[phase] || 0) + 1;
+        readyContainers += Number(pod.ready_containers || 0);
+        totalContainers += Number(pod.total_containers || 0);
+        restarts += Number(pod.restart_count || 0);
+
+        (pod.containers || []).forEach(function(item) {
+            const resources = item.resources || {};
+            configuredContainers++;
+
+            if (!resources.cpu_request_set) missingCPURequests++;
+            if (!resources.cpu_limit_set) missingCPULimits++;
+            if (!resources.memory_request_set) missingMemoryRequests++;
+            if (!resources.memory_limit_set) missingMemoryLimits++;
+
+            containerRows.push([
+                pod.namespace || "--",
+                pod.name || "--",
+                item.name || "--",
+                item.init ? (item.restartable ? "Restartable init" : "Init") : "Regular",
+                formatKubernetesCPU(resources.cpu_request_milli, resources.cpu_request_set),
+                formatKubernetesCPU(resources.cpu_limit_milli, resources.cpu_limit_set),
+                formatKubernetesMemory(resources.memory_request_bytes, resources.memory_request_set),
+                formatKubernetesMemory(resources.memory_limit_bytes, resources.memory_limit_set)
+            ]);
+        });
+    });
+
+    let healthyDeployments = 0;
+    let underReplicatedDeployments = 0;
+
+    deployments.forEach(function(deployment) {
+        const desired = Number(deployment.replicas || 0);
+        const ready = Number(deployment.ready_replicas || 0);
+
+        if (ready >= desired) healthyDeployments++;
+        else underReplicatedDeployments++;
+    });
+
+    const collectionRows = [];
+    [
+        ["nodes", "Nodes"],
+        ["namespaces", "Namespaces"],
+        ["pods", "Pods"],
+        ["deployments", "Deployments"],
+        ["services", "Services"],
+        ["persistent_volumes", "Persistent volumes"],
+        ["storage_classes", "Storage classes"]
+    ].forEach(function(resource) {
+        const result = collection[resource[0]] || {};
+        collectionRows.push([
+            resource[1],
+            result.status || "unknown",
+            result.error || "--"
+        ]);
+    });
+
+    const expectedResources = [
+        "nodes", "namespaces", "pods", "deployments", "services",
+        "persistent_volumes", "storage_classes"
+    ];
+    let failedCollections = 0;
+    let notAttemptedCollections = 0;
+    let unknownCollections = 0;
+
+    expectedResources.forEach(function(resource) {
+        const result = collection[resource];
+        const status = result && result.status;
+
+        if (status === "failed") failedCollections++;
+        else if (status === "not_attempted") notAttemptedCollections++;
+        else if (status !== "success") unknownCollections++;
+    });
+
+    const collectionSummary = failedCollections > 0 || notAttemptedCollections > 0
+        ? "Partial collection"
+        : unknownCollections > 0
+            ? "Incomplete / unknown collection status"
+            : "Collection complete";
+
+    let html = "";
+    html += "<p><b>Connection:</b> Connected";
+    html += " · <b>Context:</b> " + safe(k8s.context || "--");
+    html += " · <b>Server:</b> " + safe(k8s.server_version || "--");
+    html += " · <b>Platform:</b> " + safe(k8s.platform_version || "--") + "</p>";
+    html += "<p><b>Collection:</b> " + safe(collectionSummary);
+    html += " · <b>Collected at:</b> " +
+        safe(k8s.collected_at ? new Date(k8s.collected_at).toLocaleString() : "--") +
+        "</p>";
+
+    html += "<div class='grid'>";
+    html += "<div class='card'><h3>Nodes</h3><p>" +
+        nodes.length + " total · " + readyNodes + " Ready</p><p>" +
+        unschedulableNodes + " unschedulable</p></div>";
+    html += "<div class='card'><h3>Pods</h3><p>" +
+        pods.length + " total</p><p>" +
+        readyContainers + " / " + totalContainers + " containers ready</p></div>";
+    html += "<div class='card'><h3>Deployments</h3><p>" +
+        deployments.length + " total</p><p>" +
+        healthyDeployments + " healthy · " +
+        underReplicatedDeployments + " under-replicated</p></div>";
+    html += "<div class='card'><h3>Restarts</h3><p>" +
+        restarts + " observed container restarts</p></div>";
+    html += "</div>";
+
+    html += "<h3>Node Capacity and Allocatable Resources</h3>";
+    function formatNodeAggregate(value, nodesWithValue, totalNodes, formatter) {
+        if (totalNodes === 0 || nodesWithValue === 0) return "Unavailable";
+        if (nodesWithValue < totalNodes) {
+            return "Partial data (" + nodesWithValue + "/" + totalNodes +
+                " nodes; subtotal: " + formatter(value, true) + ")";
+        }
+        return formatter(value, true);
+    }
+
+    html += renderTable(
+        ["Resource", "Capacity", "Allocatable"],
+        [
+            ["CPU",
+                formatNodeAggregate(capacityCPU, capacityCPUSet, nodes.length, formatKubernetesCPU),
+                formatNodeAggregate(allocatableCPU, allocatableCPUSet, nodes.length, formatKubernetesCPU)],
+            ["Memory",
+                formatNodeAggregate(capacityMemory, capacityMemorySet, nodes.length, formatKubernetesMemory),
+                formatNodeAggregate(allocatableMemory, allocatableMemorySet, nodes.length, formatKubernetesMemory)]
+        ]
+    );
+
+    html += "<h3>Pod Phases</h3>";
+    html += renderTable(
+        ["Phase", "Pods"],
+        Object.keys(podPhases).sort().map(function(phase) {
+            return [phase, podPhases[phase]];
+        })
+    );
+
+    html += "<h3>Container Resource Configuration</h3>";
+    html += "<p class='muted'>Configured requests and limits are shown per container. Missing values are counted separately; they are not treated as zero.</p>";
+    html += "<p><b>Containers inspected (regular + init):</b> " + configuredContainers +
+        " · <b>Missing CPU requests:</b> " + missingCPURequests +
+        " · <b>Missing CPU limits:</b> " + missingCPULimits +
+        " · <b>Missing memory requests:</b> " + missingMemoryRequests +
+        " · <b>Missing memory limits:</b> " + missingMemoryLimits + "</p>";
+    html += renderTable(
+        ["Namespace", "Pod", "Container", "Kind", "CPU Request", "CPU Limit", "Memory Request", "Memory Limit"],
+        containerRows
+    );
+
+    html += "<h3>Collection Status</h3>";
+    html += renderTable(["Resource", "Status", "Error"], collectionRows);
+
+    html += "<p class='muted'><b>Live Kubernetes CPU/memory utilization:</b> Not collected yet. Metrics API integration is pending. Capacity and configured requests/limits above are not actual usage measurements.</p>";
+
+    if (Array.isArray(k8s.collection_errors) && k8s.collection_errors.length > 0) {
+        html += "<h3>Collection Errors</h3><ul>";
+        k8s.collection_errors.forEach(function(error) {
+            html += "<li>" + safe(error) + "</li>";
+        });
+        html += "</ul>";
+    }
+
+    container.innerHTML = html;
+}
+
 async function refreshOverview() {
     const data = await getJSON("/api/overview");
 
     const inv = data.inventory;
     const report = data.checks;
 
+
+    renderKubernetesOverview(inv.kubernetes);
     document.getElementById("hostname").textContent =
         inv.hostname || "--";
 
