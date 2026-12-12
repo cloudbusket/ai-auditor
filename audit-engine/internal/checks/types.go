@@ -92,13 +92,14 @@ type Summary struct {
 }
 
 type Report struct {
-	GeneratedAt    time.Time        `json:"generated_at"`
-	OverallStatus  Status           `json:"overall_status"`
-	Summary        Summary          `json:"summary"`
-	Modules        []ModuleResult   `json:"modules"`
-	Coverage       []Coverage       `json:"coverage"`
-	CloudInventory *cloud.Inventory `json:"cloud_inventory,omitempty"`
-	Findings       []Finding        `json:"findings"`
+	GeneratedAt       time.Time                `json:"generated_at"`
+	OverallStatus     Status                   `json:"overall_status"`
+	Summary           Summary                  `json:"summary"`
+	Modules           []ModuleResult           `json:"modules"`
+	Coverage          []Coverage               `json:"coverage"`
+	CloudInventory    *cloud.Inventory         `json:"cloud_inventory,omitempty"`
+	AWSCostAssessment *cloud.AWSCostAssessment `json:"aws_cost_assessment,omitempty"`
+	Findings          []Finding                `json:"findings"`
 }
 
 func NewReport() Report {

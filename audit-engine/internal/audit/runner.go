@@ -9,12 +9,18 @@ import (
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/cloud"
 )
 
+// AWSCostAssessor retrieves AWS Cost Optimization Hub recommendations.
+type AWSCostAssessor interface {
+	Assess(ctx context.Context, accountID string) (cloud.AWSCostAssessment, error)
+}
+
 // Config defines the settings for a consolidated audit.
 type Config struct {
-	TargetPath     string
-	Timeout        time.Duration
-	CloudCollector cloud.Collector
-	CloudConfig    cloud.Config
+	TargetPath      string
+	Timeout         time.Duration
+	CloudCollector  cloud.Collector
+	CloudConfig     cloud.Config
+	AWSCostAssessor AWSCostAssessor
 }
 
 // Run executes infrastructure, optional application security,
@@ -78,7 +84,117 @@ func Run(
 		runCloudDiscovery(ctx, &report, config)
 	}
 
+	if report.CloudInventory != nil &&
+		report.CloudInventory.Provider == cloud.ProviderAWS &&
+		config.AWSCostAssessor != nil {
+		runAWSCostAssessment(ctx, &report, config)
+	}
+
 	return report
+}
+
+func runAWSCostAssessment(
+	ctx context.Context,
+	report *checks.Report,
+	config Config,
+) {
+	started := time.Now().UTC()
+	accountID := report.CloudInventory.AccountID
+
+	if accountID == "" {
+		completed := time.Now().UTC()
+		coverage := checks.Coverage{
+			Provider:    string(cloud.ProviderAWS),
+			Category:    "cost_optimization_hub",
+			Status:      checks.CoverageError,
+			Message:     "AWS account ID is unavailable; cost assessment was not run.",
+			StartedAt:   started,
+			CompletedAt: completed,
+			DurationMs:  completed.Sub(started).Milliseconds(),
+		}
+		report.AddCoverage(coverage)
+		report.AddModule(checks.ModuleResult{
+			Name:        "aws_cost_optimization",
+			Status:      checks.ModuleFailed,
+			Message:     coverage.Message,
+			StartedAt:   started,
+			CompletedAt: completed,
+			DurationMs:  completed.Sub(started).Milliseconds(),
+		})
+		return
+	}
+
+	assessment, err := config.AWSCostAssessor.Assess(ctx, accountID)
+	completed := time.Now().UTC()
+
+	// Preserve partial assessment data even when the API returned an error.
+	// Assign the assessment after normalizing its coverage below.
+	//report.AWSCostAssessment = &assessment
+
+	coverage := checks.Coverage{
+		Provider:      string(assessment.Coverage.Provider),
+		Category:      assessment.Coverage.Category,
+		Status:        checks.CoverageStatus(assessment.Coverage.Status),
+		ResourceCount: assessment.Coverage.ResourceCount,
+		Message:       assessment.Coverage.Message,
+		StartedAt:     assessment.Coverage.StartedAt,
+		CompletedAt:   assessment.Coverage.CompletedAt,
+		DurationMs:    assessment.Coverage.DurationMs,
+	}
+	if coverage.Provider == "" {
+		coverage.Provider = string(cloud.ProviderAWS)
+	}
+	if coverage.Category == "" {
+		coverage.Category = "cost_optimization_hub"
+	}
+	if coverage.Status == "" {
+		coverage.Status = checks.CoverageError
+	}
+	if coverage.StartedAt.IsZero() {
+		coverage.StartedAt = started
+	}
+	if coverage.CompletedAt.IsZero() {
+		coverage.CompletedAt = completed
+	}
+	if coverage.DurationMs == 0 {
+		coverage.DurationMs = completed.Sub(started).Milliseconds()
+	}
+	if err != nil && coverage.Message == "" {
+		coverage.Message = err.Error()
+	}
+	assessment.Coverage = cloud.Coverage{
+		Provider:      cloud.Provider(coverage.Provider),
+		Category:      coverage.Category,
+		Status:        cloud.CoverageStatus(coverage.Status),
+		ResourceCount: coverage.ResourceCount,
+		Message:       coverage.Message,
+		StartedAt:     coverage.StartedAt,
+		CompletedAt:   coverage.CompletedAt,
+		DurationMs:    coverage.DurationMs,
+	}
+	report.AWSCostAssessment = &assessment
+	report.AddCoverage(coverage)
+
+	moduleStatus := checks.ModuleCompleted
+	moduleMessage := "AWS Cost Optimization Hub assessment completed."
+	if coverage.Status == checks.CoveragePartial {
+		moduleMessage = "AWS cost assessment completed with partial recommendation data."
+	} else if err != nil || coverage.Status == checks.CoverageError ||
+		coverage.Status == checks.CoveragePermissionDenied {
+		moduleStatus = checks.ModuleFailed
+		moduleMessage = "AWS cost assessment could not be completed: " + coverage.Message
+	} else if coverage.Status != checks.CoverageCompleted {
+		moduleMessage = "AWS cost assessment completed with coverage status: " + string(coverage.Status) + "."
+	}
+
+	report.AddModule(checks.ModuleResult{
+		Name:        "aws_cost_optimization",
+		Status:      moduleStatus,
+		Message:     moduleMessage,
+		StartedAt:   started,
+		CompletedAt: completed,
+		DurationMs:  completed.Sub(started).Milliseconds(),
+	})
 }
 
 func runCloudDiscovery(

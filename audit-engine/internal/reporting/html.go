@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/checks"
+	"github.com/cloudbusket/ai-auditor/audit-engine/internal/cloud"
 )
 
 type riskCount struct {
@@ -47,6 +48,72 @@ type reportData struct {
 	Findings        []checks.Finding
 	CoverageSummary coverageSummary
 	CoverageGaps    []coverageGap
+	AWSCost         awsCostSummary
+}
+
+type awsCostCurrencyTotal struct {
+	Currency string
+	Amount   float64
+	Count    int
+}
+
+type awsCostSummary struct {
+	RecommendationCount int
+	Savings             []awsCostCurrencyTotal
+	MonthlyCosts        []awsCostCurrencyTotal
+}
+
+func summarizeAWSCost(assessment *cloud.AWSCostAssessment) awsCostSummary {
+	summary := awsCostSummary{}
+	if assessment == nil {
+		return summary
+	}
+
+	summary.RecommendationCount = len(assessment.Recommendations)
+	savings := make(map[string]*awsCostCurrencyTotal)
+	costs := make(map[string]*awsCostCurrencyTotal)
+
+	add := func(target map[string]*awsCostCurrencyTotal, currency string, amount float64) {
+		currency = strings.TrimSpace(currency)
+		if currency == "" {
+			currency = "Currency not supplied"
+		}
+		total := target[currency]
+		if total == nil {
+			total = &awsCostCurrencyTotal{Currency: currency}
+			target[currency] = total
+		}
+		total.Amount += amount
+		total.Count++
+	}
+
+	for _, recommendation := range assessment.Recommendations {
+		currency := ""
+		if recommendation.CurrencyCode != nil {
+			currency = *recommendation.CurrencyCode
+		}
+		if recommendation.EstimatedMonthlySavings != nil {
+			add(savings, currency, *recommendation.EstimatedMonthlySavings)
+		}
+		if recommendation.EstimatedMonthlyCost != nil {
+			add(costs, currency, *recommendation.EstimatedMonthlyCost)
+		}
+	}
+
+	toSorted := func(values map[string]*awsCostCurrencyTotal) []awsCostCurrencyTotal {
+		result := make([]awsCostCurrencyTotal, 0, len(values))
+		for _, value := range values {
+			result = append(result, *value)
+		}
+		sort.Slice(result, func(i, j int) bool {
+			return result[i].Currency < result[j].Currency
+		})
+		return result
+	}
+
+	summary.Savings = toSorted(savings)
+	summary.MonthlyCosts = toSorted(costs)
+	return summary
 }
 
 var reportTemplate = template.Must(template.New("audit-report").Funcs(template.FuncMap{
@@ -56,6 +123,12 @@ var reportTemplate = template.Must(template.New("audit-report").Funcs(template.F
 			return "Not available"
 		}
 		return t.UTC().Format("02 Jan 2006 15:04:05 UTC")
+	},
+	"formatFloat": func(value *float64) string {
+		if value == nil {
+			return "Not provided"
+		}
+		return fmt.Sprintf("%.2f", *value)
 	},
 	"score": func(s *int) string {
 		if s == nil {
@@ -267,6 +340,66 @@ footer{text-align:center;padding:22px;color:var(--muted);font-size:13px}
 {{end}}
 </section>
 
+{{if .Report.AWSCostAssessment}}
+<section>
+<h2>AWS Cost Optimization</h2>
+<p class="muted">Recommendations and savings estimates are provided by AWS Cost Optimization Hub. Estimated monthly savings are not actual billed savings or guaranteed realized savings.</p>
+
+<div class="metrics">
+<div class="metric"><strong>{{.AWSCost.RecommendationCount}}</strong><span>Recommendations</span></div>
+<div class="metric"><strong>{{.Report.AWSCostAssessment.Status}}</strong><span>Assessment status</span></div>
+<div class="metric"><strong>{{if .Report.AWSCostAssessment.EnrollmentStatus}}{{.Report.AWSCostAssessment.EnrollmentStatus}}{{else}}Unknown{{end}}</strong><span>Enrollment</span></div>
+</div>
+
+{{if .Report.AWSCostAssessment.Coverage.Message}}
+<p><strong>Assessment details:</strong> {{.Report.AWSCostAssessment.Coverage.Message}}</p>
+{{end}}
+
+{{if .Report.AWSCostAssessment.Recommendations}}
+<h3>Estimated monthly savings by currency</h3>
+{{if .AWSCost.Savings}}
+<table><thead><tr><th>Currency</th><th>Estimated monthly savings</th><th>Values included</th></tr></thead><tbody>
+{{range .AWSCost.Savings}}<tr><td>{{.Currency}}</td><td>{{printf "%.2f" .Amount}}</td><td>{{.Count}}</td></tr>{{end}}
+</tbody></table>
+{{else}}
+<p>AWS did not provide estimated monthly savings values for these recommendations.</p>
+{{end}}
+
+<h3>Estimated monthly costs by currency</h3>
+{{if .AWSCost.MonthlyCosts}}
+<table><thead><tr><th>Currency</th><th>Estimated monthly cost</th><th>Values included</th></tr></thead><tbody>
+{{range .AWSCost.MonthlyCosts}}<tr><td>{{.Currency}}</td><td>{{printf "%.2f" .Amount}}</td><td>{{.Count}}</td></tr>{{end}}
+</tbody></table>
+{{else}}
+<p>AWS did not provide estimated monthly cost values for these recommendations.</p>
+{{end}}
+
+<h3>Recommendations</h3>
+{{range .Report.AWSCostAssessment.Recommendations}}
+<div class="finding">
+<div class="finding-head">
+<h3>{{if .ActionType}}{{.ActionType}}{{else}}Cost optimization recommendation{{end}}</h3>
+<span class="pill">{{if .ImplementationEffort}}{{.ImplementationEffort}}{{else}}Effort not provided{{end}}</span>
+</div>
+<p><strong>Resource:</strong> {{if .ResourceID}}{{.ResourceID}}{{else if .ResourceARN}}{{.ResourceARN}}{{else}}Not provided{{end}}</p>
+<p><strong>Recommendation ID:</strong> {{if .RecommendationID}}{{.RecommendationID}}{{else}}Not provided{{end}}</p>
+<p><strong>Region:</strong> {{if .Region}}{{.Region}}{{else}}Not provided{{end}} · <strong>Source:</strong> {{if .Source}}{{.Source}}{{else}}Not provided{{end}}</p>
+<p><strong>Current resource:</strong> {{if .CurrentResourceType}}{{.CurrentResourceType}}{{else}}Not provided{{end}}{{if .CurrentResourceSummary}} — {{.CurrentResourceSummary}}{{end}}</p>
+<p><strong>Recommended resource:</strong> {{if .RecommendedResourceType}}{{.RecommendedResourceType}}{{else}}Not provided{{end}}{{if .RecommendedResourceSummary}} — {{.RecommendedResourceSummary}}{{end}}</p>
+<p><strong>Estimated monthly cost:</strong> {{if .EstimatedMonthlyCost}}{{formatFloat .EstimatedMonthlyCost}}{{if .CurrencyCode}} {{.CurrencyCode}}{{else}} (currency not supplied){{end}}{{else}}Not provided{{end}}</p>
+<p><strong>Estimated monthly savings:</strong> {{if .EstimatedMonthlySavings}}{{formatFloat .EstimatedMonthlySavings}}{{if .CurrencyCode}} {{.CurrencyCode}}{{else}} (currency not supplied){{end}}{{else}}Not provided{{end}}</p>
+<p><strong>Estimated savings percentage:</strong> {{if .EstimatedSavingsPercentage}}{{printf "%.2f%%" .EstimatedSavingsPercentage}}{{else}}Not provided{{end}}</p>
+<p><strong>Lookback period:</strong> {{if .RecommendationLookbackPeriodDays}}{{.RecommendationLookbackPeriodDays}} days{{else}}Not provided{{end}}</p>
+<p><strong>Last refreshed:</strong> {{if .LastRefreshTimestamp}}{{formatTime .LastRefreshTimestamp}}{{else}}Not provided{{end}}</p>
+<p><strong>Restart needed:</strong> {{if .RestartNeeded}}{{.RestartNeeded}}{{else}}Not provided{{end}} · <strong>Rollback possible:</strong> {{if .RollbackPossible}}{{.RollbackPossible}}{{else}}Not provided{{end}}</p>
+</div>
+{{end}}
+{{else}}
+<p>No recommendations were returned by Cost Optimization Hub. This does not establish that the account has zero potential savings.</p>
+{{end}}
+</section>
+{{end}}
+
 <section>
 <h2>Detailed Findings</h2>
 {{if .Findings}}
@@ -331,6 +464,7 @@ func RenderHTML(report checks.Report) ([]byte, error) {
 		Findings:        report.Findings,
 		CoverageSummary: coverageStats,
 		CoverageGaps:    coverageGaps,
+		AWSCost:         summarizeAWSCost(report.AWSCostAssessment),
 	}
 
 	data.Executive = executiveSummary(report)

@@ -58,6 +58,7 @@ security checks and combine their findings into one audit report.`,
 			return err
 		}
 		var cloudCollector cloud.Collector
+		var awsCostAssessor audit.AWSCostAssessor
 
 		selection, err := resolveCloudProvider(scanCloudProvider, scanCloudProject)
 		if err != nil {
@@ -79,13 +80,23 @@ security checks and combine their findings into one audit report.`,
 					return fmt.Errorf("initialize AWS cloud collector: %w", err)
 				}
 				cloudCollector = collector
+
+				costAssessor, err := cloud.NewAWSCostCollector(
+					ctx,
+					cloud.AWSCostOptimizationHubRegion,
+				)
+				if err != nil {
+					return fmt.Errorf("initialize AWS Cost Optimization Hub collector: %w", err)
+				}
+				awsCostAssessor = costAssessor
 			}
 		}
 
 		report := audit.Run(ctx, scanner, audit.Config{
-			TargetPath:     scanTarget,
-			Timeout:        scanTimeout,
-			CloudCollector: cloudCollector,
+			TargetPath:      scanTarget,
+			Timeout:         scanTimeout,
+			CloudCollector:  cloudCollector,
+			AWSCostAssessor: awsCostAssessor,
 			CloudConfig: cloud.Config{
 				ProjectID: selection.projectID,
 			},

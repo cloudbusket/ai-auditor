@@ -42,6 +42,22 @@ func (c *testCloudCollector) Discover(
 	return c.inventory, c.err
 }
 
+type testAWSCostAssessor struct {
+	assessment cloud.AWSCostAssessment
+	err        error
+	accountID  string
+	calls      int
+}
+
+func (a *testAWSCostAssessor) Assess(
+	_ context.Context,
+	accountID string,
+) (cloud.AWSCostAssessment, error) {
+	a.calls++
+	a.accountID = accountID
+	return a.assessment, a.err
+}
+
 func findModule(t *testing.T, report checks.Report, name string) checks.ModuleResult {
 	t.Helper()
 
@@ -382,6 +398,303 @@ func TestRunAWSCloudDiscoveryProducesPublicIPFinding(t *testing.T) {
 
 	if module.Status != checks.ModuleCompleted {
 		t.Errorf("expected completed cloud discovery, got %q", module.Status)
+	}
+}
+
+func TestRunAWSCostAssessmentSuccess(t *testing.T) {
+	collector := &testCloudCollector{
+		inventory: cloud.Inventory{
+			Provider:  cloud.ProviderAWS,
+			AccountID: "123456789012",
+			Coverage: []cloud.Coverage{
+				{
+					Provider: cloud.ProviderAWS,
+					Category: "ec2_instances",
+					Status:   cloud.CoverageCompleted,
+				},
+			},
+		},
+	}
+
+	savings := 12.50
+	currency := "USD"
+	recommendationID := "rec-123"
+	resourceID := "i-0123456789abcdef0"
+
+	assessor := &testAWSCostAssessor{
+		assessment: cloud.AWSCostAssessment{
+			Provider:         cloud.ProviderAWS,
+			AccountID:        "123456789012",
+			Region:           "us-east-1",
+			EnrollmentStatus: "Active",
+			Status:           cloud.CoverageCompleted,
+			Recommendations: []cloud.AWSCostRecommendation{
+				{
+					RecommendationID:        &recommendationID,
+					ResourceID:              &resourceID,
+					EstimatedMonthlySavings: &savings,
+					CurrencyCode:            &currency,
+				},
+			},
+			Coverage: cloud.Coverage{
+				Provider:      cloud.ProviderAWS,
+				Category:      "cost_optimization_hub",
+				Status:        cloud.CoverageCompleted,
+				ResourceCount: 1,
+				Message:       "Cost recommendations retrieved.",
+			},
+		},
+	}
+
+	report := Run(
+		context.Background(),
+		&testAppSecScanner{},
+		Config{
+			TargetPath:      ".",
+			CloudCollector:  collector,
+			AWSCostAssessor: assessor,
+		},
+	)
+
+	if assessor.calls != 1 {
+		t.Fatalf("expected one cost assessment call, got %d", assessor.calls)
+	}
+	if assessor.accountID != "123456789012" {
+		t.Errorf("expected discovered account ID to be passed, got %q",
+			assessor.accountID)
+	}
+
+	if report.AWSCostAssessment == nil {
+		t.Fatal("expected AWS cost assessment in report")
+	}
+
+	assessment := report.AWSCostAssessment
+	if assessment.AccountID != "123456789012" {
+		t.Errorf("unexpected assessment account ID %q", assessment.AccountID)
+	}
+	if len(assessment.Recommendations) != 1 {
+		t.Fatalf("expected one recommendation, got %d",
+			len(assessment.Recommendations))
+	}
+	if assessment.Recommendations[0].RecommendationID == nil ||
+		*assessment.Recommendations[0].RecommendationID != recommendationID {
+		t.Errorf("unexpected recommendation ID: %+v",
+			assessment.Recommendations[0].RecommendationID)
+	}
+	if assessment.Recommendations[0].EstimatedMonthlySavings == nil ||
+		*assessment.Recommendations[0].EstimatedMonthlySavings != savings {
+		t.Errorf("unexpected monthly savings: %+v",
+			assessment.Recommendations[0].EstimatedMonthlySavings)
+	}
+
+	var costCoverage *checks.Coverage
+	for i := range report.Coverage {
+		if report.Coverage[i].Category == "cost_optimization_hub" {
+			costCoverage = &report.Coverage[i]
+			break
+		}
+	}
+	if costCoverage == nil {
+		t.Fatal("expected Cost Optimization Hub coverage in report")
+	}
+	if costCoverage.Status != checks.CoverageCompleted {
+		t.Errorf("expected completed cost coverage, got %q",
+			costCoverage.Status)
+	}
+	if assessment.Coverage.Status != cloud.CoverageCompleted ||
+		assessment.Coverage.Category != costCoverage.Category ||
+		assessment.Coverage.ResourceCount != costCoverage.ResourceCount {
+		t.Errorf("assessment coverage does not match report coverage: assessment=%+v report=%+v",
+			assessment.Coverage, *costCoverage)
+	}
+
+	module := findModule(t, report, "aws_cost_optimization")
+	if module.Status != checks.ModuleCompleted {
+		t.Errorf("expected completed cost module, got %q", module.Status)
+	}
+}
+
+func TestRunAWSCostAssessmentNotConfigured(t *testing.T) {
+	collector := &testCloudCollector{
+		inventory: cloud.Inventory{
+			Provider:  cloud.ProviderAWS,
+			AccountID: "123456789012",
+		},
+	}
+
+	assessor := &testAWSCostAssessor{
+		assessment: cloud.AWSCostAssessment{
+			Provider:         cloud.ProviderAWS,
+			AccountID:        "123456789012",
+			Region:           "us-east-1",
+			EnrollmentStatus: "Inactive",
+			Status:           cloud.CoverageNotConfigured,
+			Coverage: cloud.Coverage{
+				Provider: cloud.ProviderAWS,
+				Category: "cost_optimization_hub",
+				Status:   cloud.CoverageNotConfigured,
+				Message:  "Cost Optimization Hub is not enabled for this account.",
+			},
+		},
+	}
+
+	report := Run(
+		context.Background(),
+		&testAppSecScanner{},
+		Config{
+			CloudCollector:  collector,
+			AWSCostAssessor: assessor,
+		},
+	)
+
+	if assessor.calls != 1 {
+		t.Fatalf("expected one cost assessment call, got %d", assessor.calls)
+	}
+
+	if report.AWSCostAssessment == nil {
+		t.Fatal("expected cost assessment to be preserved")
+	}
+
+	if report.AWSCostAssessment.Status != cloud.CoverageNotConfigured {
+		t.Errorf("expected not_configured assessment, got %q",
+			report.AWSCostAssessment.Status)
+	}
+
+	if len(report.AWSCostAssessment.Recommendations) != 0 {
+		t.Errorf("expected no recommendations, got %d",
+			len(report.AWSCostAssessment.Recommendations))
+	}
+
+	var found bool
+	for _, coverage := range report.Coverage {
+		if coverage.Category == "cost_optimization_hub" {
+			found = true
+			if coverage.Status != checks.CoverageNotConfigured {
+				t.Errorf("expected not_configured coverage, got %q",
+					coverage.Status)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("expected Cost Optimization Hub coverage")
+	}
+
+	module := findModule(t, report, "aws_cost_optimization")
+	if module.Status != checks.ModuleCompleted {
+		t.Errorf("expected non-fatal completed module, got %q", module.Status)
+	}
+}
+
+func TestRunAWSCostAssessmentPermissionDenied(t *testing.T) {
+	collector := &testCloudCollector{
+		inventory: cloud.Inventory{
+			Provider:  cloud.ProviderAWS,
+			AccountID: "123456789012",
+		},
+	}
+
+	assessor := &testAWSCostAssessor{
+		assessment: cloud.AWSCostAssessment{
+			Provider:  cloud.ProviderAWS,
+			AccountID: "123456789012",
+			Status:    cloud.CoveragePermissionDenied,
+			Coverage: cloud.Coverage{
+				Provider: cloud.ProviderAWS,
+				Category: "cost_optimization_hub",
+				Status:   cloud.CoveragePermissionDenied,
+				Message:  "AccessDeniedException: not authorized.",
+			},
+		},
+		err: errors.New("Cost Optimization Hub access denied"),
+	}
+
+	report := Run(
+		context.Background(),
+		&testAppSecScanner{},
+		Config{
+			CloudCollector:  collector,
+			AWSCostAssessor: assessor,
+		},
+	)
+
+	if assessor.calls != 1 {
+		t.Fatalf("expected one cost assessment call, got %d", assessor.calls)
+	}
+
+	if report.AWSCostAssessment == nil {
+		t.Fatal("expected assessment data to be preserved despite the error")
+	}
+
+	if report.AWSCostAssessment.Status != cloud.CoveragePermissionDenied {
+		t.Errorf("expected permission_denied assessment, got %q",
+			report.AWSCostAssessment.Status)
+	}
+
+	var found bool
+	for _, coverage := range report.Coverage {
+		if coverage.Category == "cost_optimization_hub" {
+			found = true
+			if coverage.Status != checks.CoveragePermissionDenied {
+				t.Errorf("expected permission_denied coverage, got %q",
+					coverage.Status)
+			}
+			if !strings.Contains(coverage.Message, "AccessDeniedException") {
+				t.Errorf("expected access-denied message, got %q",
+					coverage.Message)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("expected Cost Optimization Hub coverage")
+	}
+
+	module := findModule(t, report, "aws_cost_optimization")
+	if module.Status != checks.ModuleFailed {
+		t.Errorf("expected failed cost module for permission denial, got %q",
+			module.Status)
+	}
+}
+
+func TestRunAWSCostAssessorNotCalledForGCP(t *testing.T) {
+	collector := &testCloudCollector{
+		inventory: cloud.Inventory{
+			Provider:  cloud.ProviderGCP,
+			ProjectID: "test-project",
+			Coverage: []cloud.Coverage{
+				{
+					Provider: cloud.ProviderGCP,
+					Category: "project_metadata",
+					Status:   cloud.CoverageCompleted,
+				},
+			},
+		},
+	}
+
+	assessor := &testAWSCostAssessor{}
+
+	report := Run(
+		context.Background(),
+		&testAppSecScanner{},
+		Config{
+			CloudCollector:  collector,
+			CloudConfig:     cloud.Config{ProjectID: "test-project"},
+			AWSCostAssessor: assessor,
+		},
+	)
+
+	if assessor.calls != 0 {
+		t.Errorf("expected no AWS cost assessment for GCP, got %d calls",
+			assessor.calls)
+	}
+
+	if report.AWSCostAssessment != nil {
+		t.Error("expected no AWS cost assessment in a GCP report")
+	}
+
+	for _, module := range report.Modules {
+		if module.Name == "aws_cost_optimization" {
+			t.Error("AWS cost optimization module should not run for GCP")
+		}
 	}
 }
 

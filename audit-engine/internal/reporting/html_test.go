@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/checks"
+	"github.com/cloudbusket/ai-auditor/audit-engine/internal/cloud"
 )
 
 func TestRenderHTMLIncludesExecutiveSummaryAndFindings(t *testing.T) {
@@ -205,5 +206,166 @@ func TestRenderHTMLCoverageSummaryAndGaps(t *testing.T) {
 
 	if strings.Contains(output, "No collection gaps were recorded") {
 		t.Error("expected coverage gaps to be listed when gaps exist")
+	}
+}
+
+func TestRenderHTMLAWSCostOptimization(t *testing.T) {
+	usd := "USD"
+	eur := "EUR"
+	zero := float64(0)
+	savingsUSD := float64(12.50)
+	savingsEUR := float64(3.25)
+	savingsUnknown := float64(4.00)
+	resource := "i-1234567890"
+	action := "Rightsize"
+	region := "ap-south-1"
+
+	report := checks.Report{
+		GeneratedAt: time.Now().UTC(),
+		AWSCostAssessment: &cloud.AWSCostAssessment{
+			Provider:         cloud.ProviderAWS,
+			AccountID:        "123456789012",
+			Region:           "us-east-1",
+			EnrollmentStatus: "Active",
+			Status:           cloud.CoverageCompleted,
+			Recommendations: []cloud.AWSCostRecommendation{
+				{
+					ResourceID:              &resource,
+					ActionType:              &action,
+					Region:                  &region,
+					CurrencyCode:            &usd,
+					EstimatedMonthlySavings: &zero,
+				},
+				{
+					CurrencyCode:            &usd,
+					EstimatedMonthlySavings: &savingsUSD,
+				},
+				{
+					CurrencyCode:            &eur,
+					EstimatedMonthlySavings: &savingsEUR,
+				},
+				{
+					EstimatedMonthlySavings: &savingsUnknown,
+				},
+			},
+		},
+	}
+
+	html, err := RenderHTML(report)
+	if err != nil {
+		t.Fatalf("RenderHTML() error = %v", err)
+	}
+	output := string(html)
+
+	required := []string{
+		"AWS Cost Optimization",
+		"Recommendations",
+		"Assessment status",
+		"Enrollment",
+		"Estimated monthly savings by currency",
+		"USD",
+		"EUR",
+		"Currency not supplied",
+		"12.50",
+		"3.25",
+		"4.00",
+		"0.00 USD",
+		"i-1234567890",
+		"Rightsize",
+		"ap-south-1",
+	}
+	for _, value := range required {
+		if !strings.Contains(output, value) {
+			t.Errorf("HTML report missing AWS cost content %q", value)
+		}
+	}
+
+	if strings.Contains(output, "Not provided</td><td>0.00") {
+		t.Error("missing monetary values must not be represented as zero")
+	}
+}
+
+func TestRenderHTMLAWSCostNoRecommendations(t *testing.T) {
+	report := checks.Report{
+		GeneratedAt: time.Now().UTC(),
+		AWSCostAssessment: &cloud.AWSCostAssessment{
+			Provider:         cloud.ProviderAWS,
+			EnrollmentStatus: "Active",
+			Status:           cloud.CoverageNoData,
+			Coverage: cloud.Coverage{
+				Provider: cloud.ProviderAWS,
+				Category: "cost_optimization_hub",
+				Status:   cloud.CoverageNoData,
+				Message:  "No recommendations returned for this account",
+			},
+		},
+	}
+
+	html, err := RenderHTML(report)
+	if err != nil {
+		t.Fatalf("RenderHTML() error = %v", err)
+	}
+	output := string(html)
+
+	for _, value := range []string{
+		"AWS Cost Optimization",
+		"No recommendations were returned by Cost Optimization Hub",
+		"No recommendations returned for this account",
+		"zero potential savings",
+	} {
+		if !strings.Contains(output, value) {
+			t.Errorf("HTML report missing expected no-recommendations content %q", value)
+		}
+	}
+
+	if strings.Contains(output, "Estimated monthly savings by currency") {
+		t.Error("savings totals should not be displayed when there are no recommendations")
+	}
+	if strings.Contains(output, "0.00") {
+		t.Error("empty recommendations must not be presented as zero savings")
+	}
+}
+
+func TestRenderHTMLOmitsAWSCostSectionWhenAssessmentMissing(t *testing.T) {
+	report := checks.Report{
+		GeneratedAt: time.Now().UTC(),
+	}
+
+	html, err := RenderHTML(report)
+	if err != nil {
+		t.Fatalf("RenderHTML() error = %v", err)
+	}
+
+	if strings.Contains(string(html), "AWS Cost Optimization") {
+		t.Error("AWS Cost Optimization section should be omitted without an assessment")
+	}
+}
+
+func TestRenderHTMLEscapesUntrustedAWSCostContent(t *testing.T) {
+	malicious := `<script>alert("cost-xss")</script>`
+	report := checks.Report{
+		GeneratedAt: time.Now().UTC(),
+		AWSCostAssessment: &cloud.AWSCostAssessment{
+			Provider: cloud.ProviderAWS,
+			Status:   cloud.CoverageCompleted,
+			Recommendations: []cloud.AWSCostRecommendation{
+				{
+					ActionType: &malicious,
+				},
+			},
+		},
+	}
+
+	html, err := RenderHTML(report)
+	if err != nil {
+		t.Fatalf("RenderHTML() error = %v", err)
+	}
+
+	output := string(html)
+	if strings.Contains(output, malicious) {
+		t.Error("report contains unescaped AWS recommendation content")
+	}
+	if !strings.Contains(output, "&lt;script&gt;") {
+		t.Error("expected AWS recommendation content to be HTML-escaped")
 	}
 }
