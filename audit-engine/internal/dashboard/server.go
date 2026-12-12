@@ -83,20 +83,50 @@ func NewHandler(password string) (http.Handler, error) {
 		scanner := &appsec.SnykScanner{}
 
 		var cloudCollector cloud.Collector
-		if cloudProjectID != "" {
-			collector, err := cloud.NewGCPCollector(ctx)
-			if err == nil {
-				cloudCollector = collector
+		var awsCostAssessor audit.AWSCostAssessor
+		var awsComputeOptimizerAssessor audit.AWSComputeOptimizerAssessor
+
+		provider := strings.ToLower(strings.TrimSpace(
+			os.Getenv("AUDITOR_CLOUD_PROVIDER"),
+		))
+
+		if provider == "" && cloudProjectID != "" {
+			// Preserve the existing GCP startup-script behavior.
+			provider = "gcp"
+		}
+
+		switch provider {
+		case "aws":
+			awsRegion := strings.TrimSpace(os.Getenv("AUDITOR_AWS_REGION"))
+			if awsRegion == "" {
+				awsRegion = strings.TrimSpace(os.Getenv("AWS_REGION"))
 			}
+
+			cloudCollector, awsCostAssessor, awsComputeOptimizerAssessor =
+				newDashboardAWSComponents(ctx, awsRegion)
+
+		case "gcp":
+			if cloudProjectID != "" {
+				collector, err := cloud.NewGCPCollector(ctx)
+				if err == nil {
+					cloudCollector = collector
+				}
+			}
+
+		case "", "none":
+			// No cloud provider selected.
+
+		default:
+			// Do not silently select a different provider.
 		}
 
 		report := audit.Run(ctx, scanner, audit.Config{
-			TargetPath:     targetPath,
-			Timeout:        5 * time.Minute,
-			CloudCollector: cloudCollector,
-			CloudConfig: cloud.Config{
-				ProjectID: cloudProjectID,
-			},
+			TargetPath:                  targetPath,
+			Timeout:                     5 * time.Minute,
+			CloudCollector:              cloudCollector,
+			CloudConfig:                 cloud.Config{ProjectID: cloudProjectID},
+			AWSCostAssessor:             awsCostAssessor,
+			AWSComputeOptimizerAssessor: awsComputeOptimizerAssessor,
 		})
 
 		record, err := history.Save(report)
@@ -166,6 +196,121 @@ func NewHandler(password string) (http.Handler, error) {
 	})
 
 	return authenticate(password, mux), nil
+}
+
+// dashboardAWSInitErrorCollector preserves AWS provider identity when
+// the discovery collector cannot be initialized.
+type dashboardAWSInitErrorCollector struct {
+	err error
+}
+
+func (c dashboardAWSInitErrorCollector) Discover(
+	_ context.Context,
+	_ cloud.Config,
+) (cloud.Inventory, error) {
+	return cloud.Inventory{
+		Provider:  cloud.ProviderAWS,
+		Resources: []cloud.Resource{},
+		Coverage:  []cloud.Coverage{},
+	}, c.err
+}
+
+type dashboardAWSCostInitErrorAssessor struct {
+	err    error
+	region string
+}
+
+func (a dashboardAWSCostInitErrorAssessor) Assess(
+	_ context.Context,
+	accountID string,
+) (cloud.AWSCostAssessment, error) {
+	now := time.Now().UTC()
+	return cloud.AWSCostAssessment{
+		Provider:  cloud.ProviderAWS,
+		AccountID: accountID,
+		Region:    a.region,
+		Status:    cloud.CoverageError,
+		Coverage: cloud.Coverage{
+			Provider:    cloud.ProviderAWS,
+			Category:    "cost_optimization_hub",
+			Status:      cloud.CoverageError,
+			Message:     a.err.Error(),
+			StartedAt:   now,
+			CompletedAt: now,
+		},
+	}, a.err
+}
+
+type dashboardAWSComputeOptimizerInitErrorAssessor struct {
+	err    error
+	region string
+}
+
+func (a dashboardAWSComputeOptimizerInitErrorAssessor) Assess(
+	_ context.Context,
+	accountID string,
+) (*cloud.AWSComputeOptimizerAssessment, error) {
+	now := time.Now().UTC()
+	return &cloud.AWSComputeOptimizerAssessment{
+		Provider:  cloud.ProviderAWS,
+		AccountID: accountID,
+		Region:    a.region,
+		Status:    cloud.CoverageError,
+		Coverage: cloud.Coverage{
+			Provider:    cloud.ProviderAWS,
+			Category:    "compute_optimizer_ec2",
+			Status:      cloud.CoverageError,
+			Message:     a.err.Error(),
+			StartedAt:   now,
+			CompletedAt: now,
+		},
+	}, a.err
+}
+
+// newDashboardAWSComponents initializes discovery and recommendation
+// assessors independently so one unavailable service does not disable others.
+func newDashboardAWSComponents(
+	ctx context.Context,
+	region string,
+) (
+	cloud.Collector,
+	audit.AWSCostAssessor,
+	audit.AWSComputeOptimizerAssessor,
+) {
+	awsCollector, err := cloud.NewAWSCollector(ctx, region)
+	var collector cloud.Collector
+	if err != nil {
+		collector = dashboardAWSInitErrorCollector{err: err}
+	} else {
+		collector = awsCollector
+	}
+
+	costCollector, err := cloud.NewAWSCostCollector(
+		ctx,
+		cloud.AWSCostOptimizationHubRegion,
+	)
+	var costAssessor audit.AWSCostAssessor
+	if err != nil {
+		costAssessor = dashboardAWSCostInitErrorAssessor{
+			err:    err,
+			region: cloud.AWSCostOptimizationHubRegion,
+		}
+	} else {
+		costAssessor = costCollector
+	}
+
+	computeCollector, err := cloud.NewAWSComputeOptimizerCollector(ctx, region)
+	var computeAssessor audit.AWSComputeOptimizerAssessor
+	if err != nil {
+		computeAssessor = dashboardAWSComputeOptimizerInitErrorAssessor{
+			err:    err,
+			region: region,
+		}
+	} else {
+		computeAssessor = computeCollector
+	}
+
+	return collector, costAssessor, computeAssessor
 }
 
 // sameOriginRequest rejects cross-origin requests when browser origin
@@ -839,6 +984,7 @@ dl.evidence-list {
     <div id="latestAssessment" class="muted">No assessment loaded.</div>
     <div id="moduleResults"></div>
     <div id="coverageResults"></div>
+    <div id="awsOptimizationResults"></div>
 </section>
 
 <section class="panel">
@@ -2398,6 +2544,226 @@ function showAssessment(report) {
     }
 
     document.getElementById("coverageResults").innerHTML = coverageHTML;
+    renderAWSOptimization(report);
+}
+
+
+
+function renderAWSOptimization(report) {
+    const container = document.getElementById("awsOptimizationResults");
+    const cost = report.aws_cost_assessment;
+    const optimizer = report.aws_compute_optimizer_assessment;
+
+    if (!cost && !optimizer) {
+        container.innerHTML = "";
+        return;
+    }
+
+    function value(v) {
+        return v === null || v === undefined || v === "" ? "--" : safe(v);
+    }
+
+    function money(amount, currency) {
+        if (amount === null || amount === undefined ||
+            !Number.isFinite(Number(amount))) {
+            return "--";
+        }
+        return value(currency) + " " + Number(amount).toFixed(2);
+    }
+
+    function heading(title, assessment) {
+        let html = "<h3>" + safe(title) + "</h3>";
+        html += "<p><strong>Status:</strong> " + value(assessment.status) +
+            " &nbsp; <strong>Enrollment:</strong> " +
+            value(assessment.enrollment_status) + "</p>";
+        html += "<p><strong>Account:</strong> " + value(assessment.account_id) +
+            " &nbsp; <strong>Region:</strong> " + value(assessment.region) + "</p>";
+        if (assessment.enrollment_reason) {
+            html += "<p><strong>Enrollment reason:</strong> " +
+                value(assessment.enrollment_reason) + "</p>";
+        }
+        if (assessment.coverage && assessment.coverage.message) {
+            html += "<p class='muted'>" + value(assessment.coverage.message) + "</p>";
+        }
+        return html;
+    }
+
+    let html = "<section class='panel'><h2>AWS Optimization</h2>";
+
+    if (cost) {
+        const recommendations = cost.recommendations || [];
+        html += heading("Cost Optimization Hub", cost);
+        html += "<p><strong>Recommendations:</strong> " +
+            recommendations.length + "</p>";
+
+        if (recommendations.length) {
+            const rows = recommendations.map(function(r) {
+                return [
+                    r.resource_id || r.resource_arn || "--",
+                    r.source || "--",
+                    r.action_type || "--",
+                    r.current_resource_type || "--",
+                    r.recommended_resource_type || "--",
+                    r.estimated_monthly_cost === undefined ? "--" :
+                        money(r.estimated_monthly_cost, r.currency_code),
+                    r.estimated_monthly_savings === undefined ? "--" :
+                        money(r.estimated_monthly_savings, r.currency_code),
+                    r.estimated_savings_percentage === undefined ? "--" :
+                        String(r.estimated_savings_percentage) + "%",
+                    r.implementation_effort || "--"
+                ];
+            });
+
+            html += renderTable([
+                "Resource", "Source", "Action", "Current type",
+                "Recommended type", "Monthly cost", "Monthly savings",
+                "Savings %", "Effort"
+            ], rows);
+
+            recommendations.forEach(function(r, index) {
+                html += "<details><summary>Cost recommendation details " +
+                    (index + 1) + "</summary><p>";
+                html += "<strong>Recommendation ID:</strong> " +
+                    value(r.recommendation_id) + "<br>";
+                html += "<strong>Region:</strong> " + value(r.region) + "<br>";
+                html += "<strong>Current summary:</strong> " +
+                    value(r.current_resource_summary) + "<br>";
+                html += "<strong>Recommended summary:</strong> " +
+                    value(r.recommended_resource_summary) + "<br>";
+                html += "<strong>Lookback days:</strong> " +
+                    value(r.recommendation_lookback_period_days) + "<br>";
+                html += "<strong>Last refreshed:</strong> " +
+                    value(r.last_refresh_timestamp) + "<br>";
+                html += "<strong>Restart needed:</strong> " +
+                    value(r.restart_needed) + "<br>";
+                html += "<strong>Rollback possible:</strong> " +
+                    value(r.rollback_possible) + "</p></details>";
+            });
+        } else {
+            html += "<p class='muted'>No recommendations were returned. " +
+                "This does not establish that there are no optimization opportunities.</p>";
+        }
+    }
+
+    if (optimizer) {
+        const recommendations = optimizer.recommendations || [];
+        html += heading("Compute Optimizer — EC2", optimizer);
+        html += "<p><strong>EC2 recommendations:</strong> " +
+            recommendations.length + "</p>";
+
+        if (recommendations.length) {
+            recommendations.forEach(function(r, index) {
+                html += "<div class='panel'><h4>EC2 recommendation " +
+                    (index + 1) + ": " +
+                    value(r.instance_name || r.instance_arn) + "</h4>";
+
+                html += "<p><strong>Current instance type:</strong> " +
+                    value(r.current_instance_type) +
+                    " &nbsp; <strong>State:</strong> " +
+                    value(r.instance_state) + "</p>";
+                html += "<p><strong>Finding:</strong> " + value(r.finding) +
+                    " &nbsp; <strong>Performance risk:</strong> " +
+                    value(r.current_performance_risk) + "</p>";
+                html += "<p><strong>Lookback days:</strong> " +
+                    value(r.look_back_period_in_days) +
+                    " &nbsp; <strong>Last refreshed:</strong> " +
+                    value(r.last_refresh_timestamp) + "</p>";
+
+                if ((r.finding_reason_codes || []).length) {
+                    html += "<p><strong>Finding reasons:</strong> " +
+                        value(r.finding_reason_codes.join(", ")) + "</p>";
+                }
+                if ((r.inferred_workload_types || []).length) {
+                    html += "<p><strong>Inferred workloads:</strong> " +
+                        value(r.inferred_workload_types.join(", ")) + "</p>";
+                }
+
+                const metrics = r.utilization_metrics || [];
+                if (metrics.length) {
+                    html += "<h5>Current utilization</h5>";
+                    html += renderTable(
+                        ["Metric", "Statistic", "Value"],
+                        metrics.map(function(m) {
+                            return [m.name, m.statistic, m.value];
+                        })
+                    );
+                }
+
+                const options = r.recommendation_options || [];
+                if (options.length) {
+                    html += "<h5>Recommendation options</h5>";
+                    html += renderTable(
+                        ["Rank", "Instance type", "Migration effort",
+                            "Performance risk", "Monthly savings",
+                            "Savings %", "After-discount monthly savings"],
+                        options.map(function(o) {
+                            const savings = o.savings_opportunity;
+                            const discounted = o.savings_after_discounts;
+                            return [
+                                o.rank,
+                                o.instance_type || "--",
+                                o.migration_effort || "--",
+                                o.performance_risk,
+                                savings ? money(
+                                    savings.estimated_monthly_savings,
+                                    savings.currency
+                                ) : "--",
+                                savings ? String(
+                                    savings.savings_opportunity_percentage
+                                ) + "%" : "--",
+                                discounted ? money(
+                                    discounted.estimated_monthly_savings,
+                                    discounted.currency
+                                ) : "--"
+                            ];
+                        })
+                    );
+
+                    options.forEach(function(o, optionIndex) {
+                        const projected = o.projected_utilization_metrics || [];
+                        if (projected.length) {
+                            html += "<p><strong>Projected utilization — option " +
+                                value(o.rank || optionIndex + 1) + "</strong></p>";
+                            html += renderTable(
+                                ["Metric", "Statistic", "Value"],
+                                projected.map(function(m) {
+                                    return [m.name, m.statistic, m.value];
+                                })
+                            );
+                        }
+                    });
+                } else {
+                    html += "<p class='muted'>No recommendation options returned.</p>";
+                }
+
+                html += "</div>";
+            });
+        } else {
+            html += "<p class='muted'>No EC2 recommendations were returned. " +
+                "This does not prove that no optimization opportunities exist.</p>";
+        }
+
+        const errors = optimizer.errors || [];
+        if (errors.length) {
+            html += "<h4>Resource errors</h4>";
+            html += renderTable(
+                ["Code", "Resource", "Message"],
+                errors.map(function(e) {
+                    return [
+                        e.code || "--",
+                        e.identifier || "--",
+                        e.message || "--"
+                    ];
+                })
+            );
+        }
+    }
+
+    html += "<p class='muted'>Savings estimates are indicative. " +
+        "Compute Optimizer options are alternatives; do not add their savings together.</p>";
+    html += "</section>";
+
+    container.innerHTML = html;
 }
 
 

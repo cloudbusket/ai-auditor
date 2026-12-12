@@ -58,6 +58,22 @@ func (a *testAWSCostAssessor) Assess(
 	return a.assessment, a.err
 }
 
+type testAWSComputeOptimizerAssessor struct {
+	assessment *cloud.AWSComputeOptimizerAssessment
+	err        error
+	accountID  string
+	calls      int
+}
+
+func (a *testAWSComputeOptimizerAssessor) Assess(
+	_ context.Context,
+	accountID string,
+) (*cloud.AWSComputeOptimizerAssessment, error) {
+	a.calls++
+	a.accountID = accountID
+	return a.assessment, a.err
+}
+
 func findModule(t *testing.T, report checks.Report, name string) checks.ModuleResult {
 	t.Helper()
 
@@ -398,6 +414,281 @@ func TestRunAWSCloudDiscoveryProducesPublicIPFinding(t *testing.T) {
 
 	if module.Status != checks.ModuleCompleted {
 		t.Errorf("expected completed cloud discovery, got %q", module.Status)
+	}
+}
+
+func TestRunAWSComputeOptimizerAssessmentSuccess(t *testing.T) {
+	collector := &testCloudCollector{
+		inventory: cloud.Inventory{
+			Provider:  cloud.ProviderAWS,
+			AccountID: "123456789012",
+		},
+	}
+
+	accountID := "123456789012"
+	instanceARN := "arn:aws:ec2:eu-north-1:123456789012:instance/i-0123456789abcdef0"
+	instanceType := "m5.large"
+	recommendedType := "m6i.large"
+	instanceName := "production-api"
+
+	assessor := &testAWSComputeOptimizerAssessor{
+		assessment: &cloud.AWSComputeOptimizerAssessment{
+			Provider:         cloud.ProviderAWS,
+			AccountID:        accountID,
+			Region:           "eu-north-1",
+			EnrollmentStatus: "Active",
+			Status:           cloud.CoverageCompleted,
+			Recommendations: []cloud.AWSComputeOptimizerRecommendation{
+				{
+					AccountID:           &accountID,
+					InstanceARN:         &instanceARN,
+					InstanceName:        &instanceName,
+					CurrentInstanceType: &instanceType,
+					Finding:             "OVER_PROVISIONED",
+					RecommendationOptions: []cloud.AWSComputeOptimizerOption{
+						{
+							Rank:            1,
+							InstanceType:    &recommendedType,
+							PerformanceRisk: 2,
+						},
+					},
+				},
+			},
+			Coverage: cloud.Coverage{
+				Provider:      cloud.ProviderAWS,
+				Category:      "compute_optimizer_ec2",
+				Status:        cloud.CoverageCompleted,
+				ResourceCount: 1,
+				Message:       "EC2 recommendations retrieved.",
+			},
+		},
+	}
+
+	report := Run(
+		context.Background(),
+		&testAppSecScanner{},
+		Config{
+			TargetPath:                  ".",
+			CloudCollector:              collector,
+			AWSComputeOptimizerAssessor: assessor,
+		},
+	)
+
+	if assessor.calls != 1 {
+		t.Fatalf("expected one Compute Optimizer assessment call, got %d", assessor.calls)
+	}
+	if assessor.accountID != accountID {
+		t.Errorf("expected discovered account ID %q, got %q", accountID, assessor.accountID)
+	}
+
+	if report.AWSComputeOptimizerAssessment == nil {
+		t.Fatal("expected Compute Optimizer assessment in report")
+	}
+
+	assessment := report.AWSComputeOptimizerAssessment
+	if assessment.AccountID != accountID {
+		t.Errorf("unexpected assessment account ID %q", assessment.AccountID)
+	}
+	if len(assessment.Recommendations) != 1 {
+		t.Fatalf("expected one recommendation, got %d", len(assessment.Recommendations))
+	}
+	recommendation := assessment.Recommendations[0]
+	if recommendation.InstanceName == nil || *recommendation.InstanceName != instanceName {
+		t.Errorf("unexpected instance name: %+v", recommendation.InstanceName)
+	}
+	if recommendation.CurrentInstanceType == nil || *recommendation.CurrentInstanceType != instanceType {
+		t.Errorf("unexpected current instance type: %+v", recommendation.CurrentInstanceType)
+	}
+	if len(recommendation.RecommendationOptions) != 1 ||
+		recommendation.RecommendationOptions[0].InstanceType == nil ||
+		*recommendation.RecommendationOptions[0].InstanceType != recommendedType {
+		t.Errorf("unexpected recommendation options: %+v", recommendation.RecommendationOptions)
+	}
+
+	var optimizerCoverage *checks.Coverage
+	for i := range report.Coverage {
+		if report.Coverage[i].Category == "compute_optimizer_ec2" {
+			optimizerCoverage = &report.Coverage[i]
+			break
+		}
+	}
+	if optimizerCoverage == nil {
+		t.Fatal("expected Compute Optimizer coverage in report")
+	}
+	if optimizerCoverage.Status != checks.CoverageCompleted {
+		t.Errorf("expected completed coverage, got %q", optimizerCoverage.Status)
+	}
+	if optimizerCoverage.ResourceCount != 1 {
+		t.Errorf("expected one covered resource, got %d", optimizerCoverage.ResourceCount)
+	}
+	if assessment.Coverage.Category != optimizerCoverage.Category ||
+		assessment.Coverage.Status != cloud.CoverageCompleted {
+		t.Errorf("assessment coverage does not match report coverage: %+v / %+v",
+			assessment.Coverage, *optimizerCoverage)
+	}
+
+	module := findModule(t, report, "aws_compute_optimizer")
+	if module.Status != checks.ModuleCompleted {
+		t.Errorf("expected completed Compute Optimizer module, got %q", module.Status)
+	}
+}
+
+func TestRunAWSComputeOptimizerAssessmentNilResult(t *testing.T) {
+	collector := &testCloudCollector{
+		inventory: cloud.Inventory{
+			Provider:  cloud.ProviderAWS,
+			AccountID: "123456789012",
+		},
+	}
+	assessor := &testAWSComputeOptimizerAssessor{}
+
+	report := Run(
+		context.Background(),
+		&testAppSecScanner{},
+		Config{
+			TargetPath:                  ".",
+			CloudCollector:              collector,
+			AWSComputeOptimizerAssessor: assessor,
+		},
+	)
+
+	if assessor.calls != 1 {
+		t.Fatalf("expected one Compute Optimizer assessment call, got %d", assessor.calls)
+	}
+	if report.AWSComputeOptimizerAssessment == nil {
+		t.Fatal("expected an error assessment when assessor returns nil")
+	}
+	if report.AWSComputeOptimizerAssessment.Status != cloud.CoverageError {
+		t.Errorf("expected error assessment status, got %q",
+			report.AWSComputeOptimizerAssessment.Status)
+	}
+	if report.AWSComputeOptimizerAssessment.Coverage.Status != cloud.CoverageError {
+		t.Errorf("expected error coverage, got %q",
+			report.AWSComputeOptimizerAssessment.Coverage.Status)
+	}
+	if !strings.Contains(report.AWSComputeOptimizerAssessment.Coverage.Message, "nil assessment") {
+		t.Errorf("expected nil-assessment message, got %q",
+			report.AWSComputeOptimizerAssessment.Coverage.Message)
+	}
+
+	module := findModule(t, report, "aws_compute_optimizer")
+	if module.Status != checks.ModuleFailed {
+		t.Errorf("expected failed module, got %q", module.Status)
+	}
+}
+
+func TestRunAWSComputeOptimizerAssessmentPermissionDenied(t *testing.T) {
+	collector := &testCloudCollector{
+		inventory: cloud.Inventory{
+			Provider:  cloud.ProviderAWS,
+			AccountID: "123456789012",
+		},
+	}
+
+	accountID := "123456789012"
+	instanceName := "production-api"
+	assessor := &testAWSComputeOptimizerAssessor{
+		assessment: &cloud.AWSComputeOptimizerAssessment{
+			Provider:  cloud.ProviderAWS,
+			AccountID: accountID,
+			Status:    cloud.CoveragePermissionDenied,
+			Recommendations: []cloud.AWSComputeOptimizerRecommendation{
+				{InstanceName: &instanceName},
+			},
+			Coverage: cloud.Coverage{
+				Provider: cloud.ProviderAWS,
+				Category: "compute_optimizer_ec2",
+				Status:   cloud.CoveragePermissionDenied,
+				Message:  "AccessDeniedException: not authorized.",
+			},
+		},
+		err: errors.New("Compute Optimizer access denied"),
+	}
+
+	report := Run(
+		context.Background(),
+		&testAppSecScanner{},
+		Config{
+			CloudCollector:              collector,
+			AWSComputeOptimizerAssessor: assessor,
+		},
+	)
+
+	if assessor.calls != 1 {
+		t.Fatalf("expected one Compute Optimizer assessment call, got %d", assessor.calls)
+	}
+	if report.AWSComputeOptimizerAssessment == nil {
+		t.Fatal("expected assessment data to be preserved despite the error")
+	}
+	if report.AWSComputeOptimizerAssessment.Status != cloud.CoveragePermissionDenied {
+		t.Errorf("expected permission_denied assessment, got %q",
+			report.AWSComputeOptimizerAssessment.Status)
+	}
+	if len(report.AWSComputeOptimizerAssessment.Recommendations) != 1 {
+		t.Errorf("expected partial recommendation data to be preserved, got %d",
+			len(report.AWSComputeOptimizerAssessment.Recommendations))
+	}
+
+	var found bool
+	for _, coverage := range report.Coverage {
+		if coverage.Category == "compute_optimizer_ec2" {
+			found = true
+			if coverage.Status != checks.CoveragePermissionDenied {
+				t.Errorf("expected permission_denied coverage, got %q", coverage.Status)
+			}
+			if !strings.Contains(coverage.Message, "AccessDeniedException") {
+				t.Errorf("expected access-denied coverage message, got %q", coverage.Message)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("expected Compute Optimizer coverage")
+	}
+
+	module := findModule(t, report, "aws_compute_optimizer")
+	if module.Status != checks.ModuleFailed {
+		t.Errorf("expected failed Compute Optimizer module, got %q", module.Status)
+	}
+}
+
+func TestRunAWSComputeOptimizerAssessorNotCalledForGCP(t *testing.T) {
+	collector := &testCloudCollector{
+		inventory: cloud.Inventory{
+			Provider:  cloud.ProviderGCP,
+			ProjectID: "test-project",
+			Coverage: []cloud.Coverage{
+				{
+					Provider: cloud.ProviderGCP,
+					Category: "project_metadata",
+					Status:   cloud.CoverageCompleted,
+				},
+			},
+		},
+	}
+
+	assessor := &testAWSComputeOptimizerAssessor{}
+
+	report := Run(
+		context.Background(),
+		&testAppSecScanner{},
+		Config{
+			CloudCollector:              collector,
+			CloudConfig:                 cloud.Config{ProjectID: "test-project"},
+			AWSComputeOptimizerAssessor: assessor,
+		},
+	)
+
+	if assessor.calls != 0 {
+		t.Errorf("expected no Compute Optimizer assessment for GCP, got %d calls", assessor.calls)
+	}
+	if report.AWSComputeOptimizerAssessment != nil {
+		t.Error("expected no Compute Optimizer assessment in a GCP report")
+	}
+
+	for _, module := range report.Modules {
+		if module.Name == "aws_compute_optimizer" {
+			t.Error("AWS Compute Optimizer module should not run for GCP")
+		}
 	}
 }
 

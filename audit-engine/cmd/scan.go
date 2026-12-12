@@ -59,6 +59,7 @@ security checks and combine their findings into one audit report.`,
 		}
 		var cloudCollector cloud.Collector
 		var awsCostAssessor audit.AWSCostAssessor
+		var awsComputeOptimizerAssessor audit.AWSComputeOptimizerAssessor
 
 		selection, err := resolveCloudProvider(scanCloudProvider, scanCloudProject)
 		if err != nil {
@@ -89,14 +90,24 @@ security checks and combine their findings into one audit report.`,
 					return fmt.Errorf("initialize AWS Cost Optimization Hub collector: %w", err)
 				}
 				awsCostAssessor = costAssessor
+
+				computeOptimizerAssessor, err := cloud.NewAWSComputeOptimizerCollector(
+					ctx,
+					scanAWSRegion,
+				)
+				if err != nil {
+					return fmt.Errorf("initialize AWS Compute Optimizer collector: %w", err)
+				}
+				awsComputeOptimizerAssessor = computeOptimizerAssessor
 			}
 		}
 
 		report := audit.Run(ctx, scanner, audit.Config{
-			TargetPath:      scanTarget,
-			Timeout:         scanTimeout,
-			CloudCollector:  cloudCollector,
-			AWSCostAssessor: awsCostAssessor,
+			TargetPath:                  scanTarget,
+			Timeout:                     scanTimeout,
+			CloudCollector:              cloudCollector,
+			AWSCostAssessor:             awsCostAssessor,
+			AWSComputeOptimizerAssessor: awsComputeOptimizerAssessor,
 			CloudConfig: cloud.Config{
 				ProjectID: selection.projectID,
 			},

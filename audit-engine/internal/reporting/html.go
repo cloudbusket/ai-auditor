@@ -400,6 +400,106 @@ footer{text-align:center;padding:22px;color:var(--muted);font-size:13px}
 </section>
 {{end}}
 
+
+{{if .Report.AWSComputeOptimizerAssessment}}
+<section>
+<h2>AWS Compute Optimizer — EC2</h2>
+<p class="muted">Recommendations are based on AWS Compute Optimizer analysis. Savings estimates are indicative, not guaranteed. Recommendation options are alternatives; their savings must not be added together. Utilization values show the statistic reported by AWS.</p>
+
+<div class="metrics">
+<div class="metric"><strong>{{len .Report.AWSComputeOptimizerAssessment.Recommendations}}</strong><span>EC2 recommendations</span></div>
+<div class="metric"><strong>{{.Report.AWSComputeOptimizerAssessment.Status}}</strong><span>Assessment status</span></div>
+<div class="metric"><strong>{{if .Report.AWSComputeOptimizerAssessment.EnrollmentStatus}}{{.Report.AWSComputeOptimizerAssessment.EnrollmentStatus}}{{else}}Unknown{{end}}</strong><span>Enrollment</span></div>
+</div>
+
+<p><strong>Account:</strong> {{if .Report.AWSComputeOptimizerAssessment.AccountID}}{{.Report.AWSComputeOptimizerAssessment.AccountID}}{{else}}Not provided{{end}} · <strong>Region:</strong> {{if .Report.AWSComputeOptimizerAssessment.Region}}{{.Report.AWSComputeOptimizerAssessment.Region}}{{else}}Not provided{{end}}</p>
+
+{{if .Report.AWSComputeOptimizerAssessment.EnrollmentReason}}
+<p><strong>Enrollment details:</strong> {{.Report.AWSComputeOptimizerAssessment.EnrollmentReason}}</p>
+{{end}}
+{{if .Report.AWSComputeOptimizerAssessment.Coverage.Message}}
+<p><strong>Assessment details:</strong> {{.Report.AWSComputeOptimizerAssessment.Coverage.Message}}</p>
+{{end}}
+
+{{if .Report.AWSComputeOptimizerAssessment.Recommendations}}
+<h3>EC2 instance recommendations</h3>
+{{range .Report.AWSComputeOptimizerAssessment.Recommendations}}
+<div class="finding">
+<div class="finding-head">
+<h3>{{if .InstanceName}}{{.InstanceName}}{{else if .InstanceARN}}{{.InstanceARN}}{{else}}EC2 instance recommendation{{end}}</h3>
+<span class="pill">{{if .Finding}}{{.Finding}}{{else}}Finding not provided{{end}}</span>
+</div>
+<p><strong>Instance ARN:</strong> {{if .InstanceARN}}{{.InstanceARN}}{{else}}Not provided{{end}}</p>
+<p><strong>Current instance type:</strong> {{if .CurrentInstanceType}}{{.CurrentInstanceType}}{{else}}Not provided{{end}} · <strong>State:</strong> {{if .InstanceState}}{{.InstanceState}}{{else}}Not provided{{end}}</p>
+<p><strong>Current performance risk:</strong> {{if .CurrentPerformanceRisk}}{{.CurrentPerformanceRisk}}{{else}}Not provided{{end}} · <strong>Lookback period:</strong> {{if .LookBackPeriodInDays}}{{.LookBackPeriodInDays}} days{{else}}Not provided{{end}}</p>
+<p><strong>Last refreshed:</strong> {{if .LastRefreshTimestamp}}{{formatTime .LastRefreshTimestamp}}{{else}}Not provided{{end}}</p>
+
+{{if .FindingReasonCodes}}
+<p><strong>Finding reasons:</strong> {{range $i, $v := .FindingReasonCodes}}{{if $i}}, {{end}}{{$v}}{{end}}</p>
+{{end}}
+{{if .InferredWorkloadTypes}}
+<p><strong>Inferred workloads:</strong> {{range $i, $v := .InferredWorkloadTypes}}{{if $i}}, {{end}}{{$v}}{{end}}</p>
+{{end}}
+
+{{if .UtilizationMetrics}}
+<h3>Current utilization metrics</h3>
+<table><thead><tr><th>Metric</th><th>Statistic</th><th>Value</th></tr></thead><tbody>
+{{range .UtilizationMetrics}}
+<tr><td>{{.Name}}</td><td>{{if .Statistic}}{{.Statistic}}{{else}}Not provided{{end}}</td><td>{{printf "%.2f" .Value}}</td></tr>
+{{end}}
+</tbody></table>
+{{end}}
+
+<h3>Ranked recommendation options</h3>
+{{if .RecommendationOptions}}
+{{range .RecommendationOptions}}
+<div class="finding">
+<p><strong>Rank:</strong> {{.Rank}} · <strong>Recommended instance type:</strong> {{if .InstanceType}}{{.InstanceType}}{{else}}Not provided{{end}}</p>
+<p><strong>Migration effort:</strong> {{if .MigrationEffort}}{{.MigrationEffort}}{{else}}Not provided{{end}} · <strong>Performance risk:</strong> {{printf "%.2f" .PerformanceRisk}}</p>
+{{if .SavingsOpportunity}}
+<p><strong>Estimated monthly savings:</strong> {{printf "%.2f" .SavingsOpportunity.EstimatedMonthlySavings}} {{if .SavingsOpportunity.Currency}}{{.SavingsOpportunity.Currency}}{{else}}(currency not supplied){{end}} · <strong>Savings opportunity:</strong> {{printf "%.2f%%" .SavingsOpportunity.SavingsOpportunityPercent}}</p>
+{{else}}
+<p><strong>Estimated monthly savings:</strong> Not provided by AWS.</p>
+{{end}}
+{{if .SavingsAfterDiscounts}}
+<p><strong>Estimated monthly savings after discounts:</strong> {{printf "%.2f" .SavingsAfterDiscounts.EstimatedMonthlySavings}} {{if .SavingsAfterDiscounts.Currency}}{{.SavingsAfterDiscounts.Currency}}{{else}}(currency not supplied){{end}} · <strong>Savings opportunity after discounts:</strong> {{printf "%.2f%%" .SavingsAfterDiscounts.SavingsOpportunityPercent}}</p>
+{{else}}
+<p><strong>Estimated monthly savings after discounts:</strong> Not provided by AWS.</p>
+{{end}}
+{{if .ProjectedUtilizationMetrics}}
+<h3>Projected utilization metrics</h3>
+<table><thead><tr><th>Metric</th><th>Statistic</th><th>Value</th></tr></thead><tbody>
+{{range .ProjectedUtilizationMetrics}}
+<tr><td>{{.Name}}</td><td>{{if .Statistic}}{{.Statistic}}{{else}}Not provided{{end}}</td><td>{{printf "%.2f" .Value}}</td></tr>
+{{end}}
+</tbody></table>
+{{end}}
+</div>
+{{end}}
+{{else}}
+<p>No recommendation options were returned for this instance.</p>
+{{end}}
+</div>
+{{end}}
+{{else}}
+<p>No EC2 recommendations were returned by AWS Compute Optimizer. This does not establish that the account has no optimization opportunities.</p>
+{{end}}
+
+{{if .Report.AWSComputeOptimizerAssessment.Errors}}
+<h3>Resource-level errors</h3>
+<table><thead><tr><th>Code</th><th>Resource</th><th>Message</th></tr></thead><tbody>
+{{range .Report.AWSComputeOptimizerAssessment.Errors}}
+<tr>
+<td>{{if .Code}}{{.Code}}{{else}}Not provided{{end}}</td>
+<td>{{if .Identifier}}{{.Identifier}}{{else}}Not provided{{end}}</td>
+<td>{{if .Message}}{{.Message}}{{else}}Not provided{{end}}</td>
+</tr>
+{{end}}
+</tbody></table>
+{{end}}
+</section>
+{{end}}
+
 <section>
 <h2>Detailed Findings</h2>
 {{if .Findings}}

@@ -2,6 +2,7 @@ package audit
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/appsec"
@@ -14,13 +15,19 @@ type AWSCostAssessor interface {
 	Assess(ctx context.Context, accountID string) (cloud.AWSCostAssessment, error)
 }
 
+// AWSComputeOptimizerAssessor retrieves AWS Compute Optimizer recommendations.
+type AWSComputeOptimizerAssessor interface {
+	Assess(ctx context.Context, accountID string) (*cloud.AWSComputeOptimizerAssessment, error)
+}
+
 // Config defines the settings for a consolidated audit.
 type Config struct {
-	TargetPath      string
-	Timeout         time.Duration
-	CloudCollector  cloud.Collector
-	CloudConfig     cloud.Config
-	AWSCostAssessor AWSCostAssessor
+	TargetPath                  string
+	Timeout                     time.Duration
+	CloudCollector              cloud.Collector
+	CloudConfig                 cloud.Config
+	AWSCostAssessor             AWSCostAssessor
+	AWSComputeOptimizerAssessor AWSComputeOptimizerAssessor
 }
 
 // Run executes infrastructure, optional application security,
@@ -88,6 +95,12 @@ func Run(
 		report.CloudInventory.Provider == cloud.ProviderAWS &&
 		config.AWSCostAssessor != nil {
 		runAWSCostAssessment(ctx, &report, config)
+	}
+
+	if report.CloudInventory != nil &&
+		report.CloudInventory.Provider == cloud.ProviderAWS &&
+		config.AWSComputeOptimizerAssessor != nil {
+		runAWSComputeOptimizerAssessment(ctx, &report, config)
 	}
 
 	return report
@@ -189,6 +202,124 @@ func runAWSCostAssessment(
 
 	report.AddModule(checks.ModuleResult{
 		Name:        "aws_cost_optimization",
+		Status:      moduleStatus,
+		Message:     moduleMessage,
+		StartedAt:   started,
+		CompletedAt: completed,
+		DurationMs:  completed.Sub(started).Milliseconds(),
+	})
+}
+
+func runAWSComputeOptimizerAssessment(
+	ctx context.Context,
+	report *checks.Report,
+	config Config,
+) {
+	started := time.Now().UTC()
+	accountID := report.CloudInventory.AccountID
+
+	if accountID == "" {
+		completed := time.Now().UTC()
+		coverage := checks.Coverage{
+			Provider:    string(cloud.ProviderAWS),
+			Category:    "compute_optimizer_ec2",
+			Status:      checks.CoverageError,
+			Message:     "AWS account ID is unavailable; Compute Optimizer assessment was not run.",
+			StartedAt:   started,
+			CompletedAt: completed,
+			DurationMs:  completed.Sub(started).Milliseconds(),
+		}
+		report.AddCoverage(coverage)
+		report.AddModule(checks.ModuleResult{
+			Name:        "aws_compute_optimizer",
+			Status:      checks.ModuleFailed,
+			Message:     coverage.Message,
+			StartedAt:   started,
+			CompletedAt: completed,
+			DurationMs:  completed.Sub(started).Milliseconds(),
+		})
+		return
+	}
+
+	assessment, err := config.AWSComputeOptimizerAssessor.Assess(ctx, accountID)
+	completed := time.Now().UTC()
+
+	if assessment == nil {
+		if err == nil {
+			err = fmt.Errorf("AWS Compute Optimizer assessor returned a nil assessment")
+		}
+		assessment = &cloud.AWSComputeOptimizerAssessment{
+			Provider:  cloud.ProviderAWS,
+			AccountID: accountID,
+			Status:    cloud.CoverageError,
+			Coverage: cloud.Coverage{
+				Provider: cloud.ProviderAWS,
+				Category: "compute_optimizer_ec2",
+				Status:   cloud.CoverageError,
+				Message:  err.Error(),
+			},
+		}
+	}
+
+	coverage := checks.Coverage{
+		Provider:      string(assessment.Coverage.Provider),
+		Category:      assessment.Coverage.Category,
+		Status:        checks.CoverageStatus(assessment.Coverage.Status),
+		ResourceCount: assessment.Coverage.ResourceCount,
+		Message:       assessment.Coverage.Message,
+		StartedAt:     assessment.Coverage.StartedAt,
+		CompletedAt:   assessment.Coverage.CompletedAt,
+		DurationMs:    assessment.Coverage.DurationMs,
+	}
+	if coverage.Provider == "" {
+		coverage.Provider = string(cloud.ProviderAWS)
+	}
+	if coverage.Category == "" {
+		coverage.Category = "compute_optimizer_ec2"
+	}
+	if coverage.Status == "" {
+		coverage.Status = checks.CoverageError
+	}
+	if coverage.StartedAt.IsZero() {
+		coverage.StartedAt = started
+	}
+	if coverage.CompletedAt.IsZero() {
+		coverage.CompletedAt = completed
+	}
+	if coverage.DurationMs == 0 {
+		coverage.DurationMs = completed.Sub(started).Milliseconds()
+	}
+	if err != nil && coverage.Message == "" {
+		coverage.Message = err.Error()
+	}
+
+	assessment.Coverage = cloud.Coverage{
+		Provider:      cloud.Provider(coverage.Provider),
+		Category:      coverage.Category,
+		Status:        cloud.CoverageStatus(coverage.Status),
+		ResourceCount: coverage.ResourceCount,
+		Message:       coverage.Message,
+		StartedAt:     coverage.StartedAt,
+		CompletedAt:   coverage.CompletedAt,
+		DurationMs:    coverage.DurationMs,
+	}
+	report.AWSComputeOptimizerAssessment = assessment
+	report.AddCoverage(coverage)
+
+	moduleStatus := checks.ModuleCompleted
+	moduleMessage := "AWS Compute Optimizer assessment completed."
+	if coverage.Status == checks.CoveragePartial {
+		moduleMessage = "AWS Compute Optimizer assessment completed with partial recommendation data."
+	} else if err != nil || coverage.Status == checks.CoverageError ||
+		coverage.Status == checks.CoveragePermissionDenied {
+		moduleStatus = checks.ModuleFailed
+		moduleMessage = "AWS Compute Optimizer assessment could not be completed: " + coverage.Message
+	} else if coverage.Status != checks.CoverageCompleted {
+		moduleMessage = "AWS Compute Optimizer assessment completed with coverage status: " + string(coverage.Status) + "."
+	}
+
+	report.AddModule(checks.ModuleResult{
+		Name:        "aws_compute_optimizer",
 		Status:      moduleStatus,
 		Message:     moduleMessage,
 		StartedAt:   started,

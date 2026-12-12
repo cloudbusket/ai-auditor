@@ -128,6 +128,12 @@ func TestDashboardPageIncludesRequiredJavaScriptHandlers(t *testing.T) {
 		`refreshMetrics().catch`,
 		`refreshOverview().catch`,
 		`refreshHistory().catch`,
+		`id="awsOptimizationResults"`,
+		`function renderAWSOptimization(report)`,
+		`renderAWSOptimization(report)`,
+		`aws_cost_assessment`,
+		`aws_compute_optimizer_assessment`,
+		`Compute Optimizer options are alternatives`,
 	}
 
 	for _, fragment := range required {

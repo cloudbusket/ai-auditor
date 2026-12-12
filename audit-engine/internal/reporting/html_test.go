@@ -369,3 +369,220 @@ func TestRenderHTMLEscapesUntrustedAWSCostContent(t *testing.T) {
 		t.Error("expected AWS recommendation content to be HTML-escaped")
 	}
 }
+
+func TestRenderHTMLAWSComputeOptimizer(t *testing.T) {
+	instanceName := "production-api"
+	instanceARN := "arn:aws:ec2:ap-south-1:123456789012:instance/i-0123456789abcdef0"
+	currentType := "m5.2xlarge"
+	recommendedType := "m6i.xlarge"
+	accountID := "123456789012"
+	currency := "USD"
+	errorCode := "AccessDenied"
+	errorID := "i-error"
+	errorMessage := "One resource could not be assessed"
+	refreshed := time.Date(2026, 12, 12, 10, 30, 0, 0, time.UTC)
+
+	report := checks.Report{
+		GeneratedAt: time.Now().UTC(),
+		AWSComputeOptimizerAssessment: &cloud.AWSComputeOptimizerAssessment{
+			Provider:         cloud.ProviderAWS,
+			AccountID:        accountID,
+			Region:           "ap-south-1",
+			EnrollmentStatus: "Active",
+			EnrollmentReason: "Organization enrollment is active",
+			Status:           cloud.CoveragePartial,
+			Coverage: cloud.Coverage{
+				Provider: cloud.ProviderAWS,
+				Category: "compute_optimizer_ec2",
+				Status:   cloud.CoveragePartial,
+				Message:  "Some EC2 resources could not be assessed",
+			},
+			Recommendations: []cloud.AWSComputeOptimizerRecommendation{
+				{
+					AccountID:              &accountID,
+					InstanceARN:            &instanceARN,
+					InstanceName:           &instanceName,
+					CurrentInstanceType:    &currentType,
+					Finding:                "OVER_PROVISIONED",
+					FindingReasonCodes:     []string{"CPUOverprovisioned"},
+					CurrentPerformanceRisk: "VeryLow",
+					InstanceState:          "running",
+					LookBackPeriodInDays:   14,
+					LastRefreshTimestamp:   &refreshed,
+					InferredWorkloadTypes:  []string{"WEB_SERVER"},
+					UtilizationMetrics: []cloud.AWSComputeOptimizerMetric{
+						{Name: "CPU", Statistic: "Maximum", Value: 72.5},
+					},
+					RecommendationOptions: []cloud.AWSComputeOptimizerOption{
+						{
+							Rank:            1,
+							InstanceType:    &recommendedType,
+							MigrationEffort: "Low",
+							PerformanceRisk: 1.25,
+							SavingsOpportunity: &cloud.AWSComputeOptimizerSavings{
+								Currency:                  currency,
+								EstimatedMonthlySavings:   125.50,
+								SavingsOpportunityPercent: 35.0,
+							},
+							SavingsAfterDiscounts: &cloud.AWSComputeOptimizerSavings{
+								Currency:                  currency,
+								EstimatedMonthlySavings:   95.25,
+								SavingsOpportunityPercent: 28.0,
+							},
+							ProjectedUtilizationMetrics: []cloud.AWSComputeOptimizerMetric{
+								{Name: "CPU", Statistic: "Maximum", Value: 85.0},
+							},
+						},
+					},
+				},
+			},
+			Errors: []cloud.AWSComputeOptimizerError{
+				{
+					Code:       &errorCode,
+					Identifier: &errorID,
+					Message:    &errorMessage,
+				},
+			},
+		},
+	}
+
+	html, err := RenderHTML(report)
+	if err != nil {
+		t.Fatalf("RenderHTML() error = %v", err)
+	}
+	output := string(html)
+
+	required := []string{
+		"AWS Compute Optimizer",
+		"EC2 recommendations",
+		"Assessment status",
+		"Enrollment",
+		"Organization enrollment is active",
+		accountID,
+		"ap-south-1",
+		instanceName,
+		instanceARN,
+		"m5.2xlarge",
+		"m6i.xlarge",
+		"OVER_PROVISIONED",
+		"CPUOverprovisioned",
+		"VeryLow",
+		"WEB_SERVER",
+		"Current utilization metrics",
+		"Projected utilization metrics",
+		"Maximum",
+		"72.50",
+		"85.00",
+		"Rank:",
+		"Low",
+		"125.50 USD",
+		"95.25 USD",
+		"Resource-level errors",
+		"AccessDenied",
+		"i-error",
+		errorMessage,
+	}
+	for _, value := range required {
+		if !strings.Contains(output, value) {
+			t.Errorf("HTML report missing AWS Compute Optimizer content %q", value)
+		}
+	}
+}
+
+func TestRenderHTMLAWSComputeOptimizerMissingSavingsAndNoRecommendations(t *testing.T) {
+	instanceName := "worker-without-savings"
+	instanceType := "t3.large"
+
+	report := checks.Report{
+		GeneratedAt: time.Now().UTC(),
+		AWSComputeOptimizerAssessment: &cloud.AWSComputeOptimizerAssessment{
+			Provider: cloud.ProviderAWS,
+			Status:   cloud.CoverageCompleted,
+			Recommendations: []cloud.AWSComputeOptimizerRecommendation{
+				{
+					InstanceName:        &instanceName,
+					CurrentInstanceType: &instanceType,
+					RecommendationOptions: []cloud.AWSComputeOptimizerOption{
+						{
+							Rank:         1,
+							InstanceType: &instanceType,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	html, err := RenderHTML(report)
+	if err != nil {
+		t.Fatalf("RenderHTML() error = %v", err)
+	}
+	output := string(html)
+
+	if !strings.Contains(output, "Estimated monthly savings:</strong> Not provided by AWS.") {
+		t.Error("missing savings should be explicitly reported as not provided")
+	}
+	if !strings.Contains(output, "Estimated monthly savings after discounts:</strong> Not provided by AWS.") {
+		t.Error("missing after-discount savings should be explicitly reported as not provided")
+	}
+	if strings.Contains(output, "0.00 USD") {
+		t.Error("missing savings must not be represented as zero")
+	}
+
+	emptyReport := checks.Report{
+		GeneratedAt: time.Now().UTC(),
+		AWSComputeOptimizerAssessment: &cloud.AWSComputeOptimizerAssessment{
+			Provider: cloud.ProviderAWS,
+			Status:   cloud.CoverageNoData,
+			Coverage: cloud.Coverage{
+				Provider: cloud.ProviderAWS,
+				Category: "compute_optimizer_ec2",
+				Status:   cloud.CoverageNoData,
+				Message:  "No recommendations returned for this account",
+			},
+		},
+	}
+
+	emptyHTML, err := RenderHTML(emptyReport)
+	if err != nil {
+		t.Fatalf("RenderHTML() for empty assessment error = %v", err)
+	}
+	emptyOutput := string(emptyHTML)
+
+	if !strings.Contains(emptyOutput, "No EC2 recommendations were returned by AWS Compute Optimizer") {
+		t.Error("expected no-recommendations explanation")
+	}
+	if strings.Contains(emptyOutput, "0.00") {
+		t.Error("empty recommendations must not be presented as zero savings")
+	}
+}
+
+func TestRenderHTMLEscapesUntrustedAWSComputeOptimizerContent(t *testing.T) {
+	malicious := `<script>alert("compute-optimizer-xss")</script>`
+	report := checks.Report{
+		GeneratedAt: time.Now().UTC(),
+		AWSComputeOptimizerAssessment: &cloud.AWSComputeOptimizerAssessment{
+			Provider:         cloud.ProviderAWS,
+			Status:           cloud.CoverageCompleted,
+			EnrollmentReason: malicious,
+			Recommendations: []cloud.AWSComputeOptimizerRecommendation{
+				{
+					InstanceName: &malicious,
+				},
+			},
+		},
+	}
+
+	html, err := RenderHTML(report)
+	if err != nil {
+		t.Fatalf("RenderHTML() error = %v", err)
+	}
+
+	output := string(html)
+	if strings.Contains(output, malicious) {
+		t.Error("report contains unescaped AWS Compute Optimizer content")
+	}
+	if !strings.Contains(output, "&lt;script&gt;") {
+		t.Error("expected AWS Compute Optimizer content to be HTML-escaped")
+	}
+}
