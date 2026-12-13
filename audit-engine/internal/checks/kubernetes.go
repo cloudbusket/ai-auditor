@@ -394,6 +394,7 @@ func checkKubernetesWorkloadSecurity(report *Report, k8s *k8sinventory.Inventory
 	checkKubernetesHostNamespaceSharing(report, k8s)
 	checkKubernetesRootExecution(report, k8s)
 	checkKubernetesDangerousCapabilities(report, k8s)
+	checkKubernetesPrivilegeEscalation(report, k8s)
 }
 
 // checkKubernetesRootExecution evaluates effective container identity settings.
@@ -575,6 +576,84 @@ func checkKubernetesDangerousCapabilities(report *Report, k8s *k8sinventory.Inve
 					"dropped_capabilities": dropped,
 					"capability_risks":     riskDetails,
 				},
+			})
+		}
+	}
+}
+
+// checkKubernetesPrivilegeEscalation reports containers that allow privilege escalation.
+// An unset allowPrivilegeEscalation defaults to true. Privileged containers and
+// containers adding SYS_ADMIN are covered by their dedicated workload findings.
+func checkKubernetesPrivilegeEscalation(report *Report, k8s *k8sinventory.Inventory) {
+	for _, pod := range k8s.Pods {
+		for _, container := range pod.Containers {
+			var allowEscalation *bool
+			privileged := false
+			hasSysAdmin := false
+
+			if container.SecurityContext != nil {
+				allowEscalation = container.SecurityContext.AllowPrivilegeEscalation
+				privileged = container.SecurityContext.Privileged != nil &&
+					*container.SecurityContext.Privileged
+
+				for _, raw := range container.SecurityContext.CapabilitiesAdd {
+					capability := strings.ToUpper(strings.TrimSpace(raw))
+					capability = strings.TrimPrefix(capability, "CAP_")
+					if capability == "SYS_ADMIN" {
+						hasSysAdmin = true
+						break
+					}
+				}
+			}
+
+			// These conditions already have dedicated K8S010/K8S014 findings.
+			if privileged || hasSysAdmin {
+				continue
+			}
+
+			status := StatusWarning
+			severity := "medium"
+			reason := "default_enabled"
+			message := "does not explicitly disable privilege escalation; the default permits it."
+
+			if allowEscalation != nil {
+				if !*allowEscalation {
+					continue
+				}
+				severity = "high"
+				reason = "explicitly_enabled"
+				message = "is explicitly configured to allow privilege escalation."
+			}
+
+			asset := pod.Namespace + "/" + pod.Name + "/" + container.Name
+			containerType := "container"
+			if container.Init {
+				containerType = "init container"
+			}
+
+			evidence := map[string]any{
+				"namespace": pod.Namespace,
+				"pod":       pod.Name,
+				"container": container.Name,
+				"init":      container.Init,
+				"reason":    reason,
+			}
+			if allowEscalation != nil {
+				evidence["allow_privilege_escalation"] = *allowEscalation
+			} else {
+				evidence["allow_privilege_escalation"] = "unset"
+			}
+
+			report.Add(Finding{
+				ID:             "K8S015",
+				Category:       "kubernetes",
+				Asset:          asset,
+				Status:         status,
+				Severity:       severity,
+				Message:        fmt.Sprintf("%s %s %s", containerType, asset, message),
+				Description:    "AllowPrivilegeEscalation controls whether a process can gain more privileges than its parent. When unset, Kubernetes defaults to allowing privilege escalation.",
+				Recommendation: "Set allowPrivilegeEscalation: false for containers that do not require privilege escalation. Review privileged mode and added Linux capabilities separately.",
+				Evidence:       evidence,
 			})
 		}
 	}

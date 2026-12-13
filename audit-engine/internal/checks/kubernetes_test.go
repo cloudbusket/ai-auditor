@@ -953,3 +953,121 @@ func TestCheckKubernetesDangerousCapabilities(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckKubernetesPrivilegeEscalation(t *testing.T) {
+	allow := true
+	deny := false
+	privileged := true
+
+	tests := []struct {
+		name         string
+		allow        *bool
+		privileged   *bool
+		capabilities []string
+		init         bool
+		wantFinding  bool
+		wantSeverity string
+		wantReason   string
+	}{
+		{
+			name:         "explicitly enabled",
+			allow:        &allow,
+			wantFinding:  true,
+			wantSeverity: "high",
+			wantReason:   "explicitly_enabled",
+		},
+		{
+			name:        "explicitly disabled",
+			allow:       &deny,
+			wantFinding: false,
+		},
+		{
+			name:         "unset defaults to allowed",
+			wantFinding:  true,
+			wantSeverity: "medium",
+			wantReason:   "default_enabled",
+		},
+		{
+			name:        "privileged container handled by K8S010",
+			allow:       &allow,
+			privileged:  &privileged,
+			wantFinding: false,
+		},
+		{
+			name:         "SYS_ADMIN handled by K8S014",
+			allow:        &allow,
+			capabilities: []string{"CAP_SYS_ADMIN"},
+			wantFinding:  false,
+		},
+		{
+			name:         "init container explicitly enabled",
+			allow:        &allow,
+			init:         true,
+			wantFinding:  true,
+			wantSeverity: "high",
+			wantReason:   "explicitly_enabled",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := NewReport()
+			inv := kubernetesTestInventory()
+
+			inv.Kubernetes.Pods = []k8sinventory.Pod{
+				{
+					Name:      "api",
+					Namespace: "production",
+					Containers: []k8sinventory.ContainerResource{
+						{
+							Name: "web",
+							Init: tt.init,
+							SecurityContext: &k8sinventory.ContainerSecurityContext{
+								AllowPrivilegeEscalation: tt.allow,
+								Privileged:               tt.privileged,
+								CapabilitiesAdd:          tt.capabilities,
+							},
+						},
+					},
+				},
+			}
+
+			checkKubernetes(&r, inv)
+
+			var findings []Finding
+			for _, finding := range r.Findings {
+				if finding.ID == "K8S015" {
+					findings = append(findings, finding)
+				}
+			}
+
+			if !tt.wantFinding {
+				if len(findings) != 0 {
+					t.Fatalf("expected no K8S015 finding, got %+v", findings)
+				}
+				return
+			}
+
+			if len(findings) != 1 {
+				t.Fatalf("expected one K8S015 finding, got %d", len(findings))
+			}
+
+			f := findings[0]
+			if f.Status != StatusWarning {
+				t.Errorf("expected warning status, got %q", f.Status)
+			}
+			if f.Severity != tt.wantSeverity {
+				t.Errorf("expected severity %q, got %q", tt.wantSeverity, f.Severity)
+			}
+			if f.Asset != "production/api/web" {
+				t.Errorf("unexpected asset: %q", f.Asset)
+			}
+			if f.Evidence["reason"] != tt.wantReason {
+				t.Errorf("expected reason %q, got %v", tt.wantReason, f.Evidence["reason"])
+			}
+			if f.Evidence["init"] != tt.init {
+				t.Errorf("expected init=%v evidence, got %v", tt.init, f.Evidence["init"])
+			}
+		})
+	}
+}
