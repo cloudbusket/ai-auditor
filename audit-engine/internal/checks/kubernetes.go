@@ -82,6 +82,7 @@ func checkKubernetes(report *Report, inv *inventory.Inventory) {
 	checkKubernetesPods(report, k8s)
 	checkKubernetesDeployments(report, k8s)
 	checkKubernetesServices(report, k8s)
+	checkKubernetesWorkloadSecurity(report, k8s)
 }
 
 // kubernetesResourceCollected determines whether a specific resource was
@@ -367,6 +368,365 @@ func checkKubernetesDeployments(report *Report, k8s *k8sinventory.Inventory) {
 				"under_replicated":    0,
 			},
 		})
+	}
+}
+
+// checkKubernetesWorkloadSecurity owns the single coverage record for
+// all Kubernetes workload-security checks.
+func checkKubernetesWorkloadSecurity(report *Report, k8s *k8sinventory.Inventory) {
+	coverage := CoveragePartial
+	message := "Pod collection was incomplete; findings cover only the pods that were successfully observed."
+	if kubernetesResourceCollected(k8s, "pods") {
+		coverage = CoverageCompleted
+		message = "Workload security configuration was assessed for all collected pods."
+	}
+
+	report.AddCoverage(Coverage{
+		Provider:      "kubernetes",
+		Category:      "workload_security",
+		Status:        coverage,
+		ResourceCount: int64(len(k8s.Pods)),
+		Message:       message,
+	})
+
+	checkKubernetesPrivilegedContainers(report, k8s)
+	checkKubernetesHostPathVolumes(report, k8s)
+	checkKubernetesHostNamespaceSharing(report, k8s)
+	checkKubernetesRootExecution(report, k8s)
+	checkKubernetesDangerousCapabilities(report, k8s)
+}
+
+// checkKubernetesRootExecution evaluates effective container identity settings.
+func checkKubernetesRootExecution(report *Report, k8s *k8sinventory.Inventory) {
+	for _, pod := range k8s.Pods {
+		for _, container := range pod.Containers {
+			var configuredUID *int64
+			var runAsNonRoot *bool
+
+			if pod.SecurityContext != nil {
+				configuredUID = pod.SecurityContext.RunAsUser
+				runAsNonRoot = pod.SecurityContext.RunAsNonRoot
+			}
+			if container.SecurityContext != nil {
+				if container.SecurityContext.RunAsUser != nil {
+					configuredUID = container.SecurityContext.RunAsUser
+				}
+				if container.SecurityContext.RunAsNonRoot != nil {
+					runAsNonRoot = container.SecurityContext.RunAsNonRoot
+				}
+			}
+
+			reason := ""
+			status := StatusWarning
+			severity := "low"
+			message := ""
+
+			switch {
+			case container.RuntimeUser != nil && container.RuntimeUser.UID == 0:
+				reason = "runtime_uid_zero"
+				status = StatusCritical
+				severity = "high"
+				message = "is observed running with UID 0."
+			case configuredUID != nil && *configuredUID == 0:
+				reason = "configured_uid_zero"
+				status = StatusCritical
+				severity = "high"
+				message = "is configured to run with UID 0."
+			case configuredUID != nil && *configuredUID != 0:
+				continue
+			case runAsNonRoot != nil && *runAsNonRoot:
+				continue
+			case runAsNonRoot != nil && !*runAsNonRoot:
+				reason = "run_as_non_root_disabled"
+				severity = "medium"
+				message = "explicitly disables the runAsNonRoot requirement."
+			default:
+				reason = "non_root_not_enforced"
+				message = "does not explicitly enforce non-root execution."
+			}
+
+			asset := pod.Namespace + "/" + pod.Name + "/" + container.Name
+			containerType := "container"
+			if container.Init {
+				containerType = "init container"
+			}
+
+			evidence := map[string]any{
+				"namespace": pod.Namespace,
+				"pod":       pod.Name,
+				"container": container.Name,
+				"init":      container.Init,
+				"reason":    reason,
+			}
+			if configuredUID != nil {
+				evidence["configured_run_as_user"] = *configuredUID
+			}
+			if runAsNonRoot != nil {
+				evidence["configured_run_as_non_root"] = *runAsNonRoot
+			}
+			if container.RuntimeUser != nil {
+				evidence["runtime_uid"] = container.RuntimeUser.UID
+				evidence["runtime_gid"] = container.RuntimeUser.GID
+			}
+
+			report.Add(Finding{
+				ID:             "K8S013",
+				Category:       "kubernetes",
+				Asset:          asset,
+				Status:         status,
+				Severity:       severity,
+				Message:        fmt.Sprintf("%s %s %s", containerType, asset, message),
+				Description:    "Running workloads as root or failing to enforce non-root execution increases the impact of container compromise and weakens workload isolation.",
+				Recommendation: "Configure runAsNonRoot: true and use a nonzero runAsUser at pod or container level. Verify the effective runtime identity and avoid root execution unless strictly required.",
+				Evidence:       evidence,
+			})
+		}
+	}
+}
+
+// checkKubernetesDangerousCapabilities reports containers that add Linux capabilities.
+func checkKubernetesDangerousCapabilities(report *Report, k8s *k8sinventory.Inventory) {
+	criticalCapabilities := map[string]bool{
+		"SYS_ADMIN":  true,
+		"SYS_MODULE": true,
+		"SYS_RAWIO":  true,
+		"SYS_PTRACE": true,
+	}
+	highRiskCapabilities := map[string]bool{
+		"DAC_OVERRIDE":    true,
+		"DAC_READ_SEARCH": true,
+		"NET_ADMIN":       true,
+		"NET_RAW":         true,
+	}
+
+	for _, pod := range k8s.Pods {
+		for _, container := range pod.Containers {
+			if container.SecurityContext == nil ||
+				len(container.SecurityContext.CapabilitiesAdd) == 0 {
+				continue
+			}
+
+			added := make([]string, 0, len(container.SecurityContext.CapabilitiesAdd))
+			dropped := make([]string, 0, len(container.SecurityContext.CapabilitiesDrop))
+			riskDetails := make(map[string]string)
+			status := StatusWarning
+			severity := "medium"
+
+			for _, raw := range container.SecurityContext.CapabilitiesAdd {
+				capability := strings.ToUpper(strings.TrimSpace(raw))
+				capability = strings.TrimPrefix(capability, "CAP_")
+				if capability == "" {
+					continue
+				}
+				added = append(added, capability)
+
+				switch {
+				case criticalCapabilities[capability]:
+					riskDetails[capability] = "critical"
+					status = StatusCritical
+					severity = "high"
+				case highRiskCapabilities[capability]:
+					riskDetails[capability] = "high"
+					if status != StatusCritical {
+						status = StatusWarning
+						severity = "high"
+					}
+				default:
+					riskDetails[capability] = "medium"
+				}
+			}
+
+			if len(added) == 0 {
+				continue
+			}
+
+			for _, raw := range container.SecurityContext.CapabilitiesDrop {
+				capability := strings.ToUpper(strings.TrimSpace(raw))
+				capability = strings.TrimPrefix(capability, "CAP_")
+				if capability != "" {
+					dropped = append(dropped, capability)
+				}
+			}
+
+			asset := pod.Namespace + "/" + pod.Name + "/" + container.Name
+			containerType := "container"
+			if container.Init {
+				containerType = "init container"
+			}
+
+			report.Add(Finding{
+				ID:       "K8S014",
+				Category: "kubernetes",
+				Asset:    asset,
+				Status:   status,
+				Severity: severity,
+				Message: fmt.Sprintf(
+					"%s %s adds Linux capabilities that increase its privileges (%s).",
+					containerType, asset, strings.Join(added, ", "),
+				),
+				Description:    "Additional Linux capabilities grant processes privileges beyond the default capability set and can weaken container isolation. The risk depends on which capabilities are added.",
+				Recommendation: "Remove unnecessary added capabilities. Prefer dropping all capabilities and adding back only the minimum required capabilities. Review high-risk capabilities such as SYS_ADMIN, SYS_MODULE, NET_ADMIN, and SYS_PTRACE.",
+				Evidence: map[string]any{
+					"namespace":            pod.Namespace,
+					"pod":                  pod.Name,
+					"container":            container.Name,
+					"init":                 container.Init,
+					"added_capabilities":   added,
+					"dropped_capabilities": dropped,
+					"capability_risks":     riskDetails,
+				},
+			})
+		}
+	}
+}
+
+// checkKubernetesHostNamespaceSharing reports pods that share host namespaces.
+func checkKubernetesHostNamespaceSharing(report *Report, k8s *k8sinventory.Inventory) {
+	for _, pod := range k8s.Pods {
+		enabledModes := make([]string, 0, 3)
+		if pod.HostNetwork {
+			enabledModes = append(enabledModes, "hostNetwork")
+		}
+		if pod.HostPID {
+			enabledModes = append(enabledModes, "hostPID")
+		}
+		if pod.HostIPC {
+			enabledModes = append(enabledModes, "hostIPC")
+		}
+		if len(enabledModes) == 0 {
+			continue
+		}
+
+		status := StatusWarning
+		severity := "medium"
+		if pod.HostPID || pod.HostIPC {
+			status = StatusCritical
+			severity = "high"
+		}
+
+		asset := pod.Namespace + "/" + pod.Name
+		report.Add(Finding{
+			ID:             "K8S012",
+			Category:       "kubernetes",
+			Asset:          asset,
+			Status:         status,
+			Severity:       severity,
+			Message:        fmt.Sprintf("Pod %s shares host namespaces (%s).", asset, strings.Join(enabledModes, ", ")),
+			Description:    "Host namespace sharing weakens pod isolation. Host networking exposes the node network namespace, while host PID or IPC sharing can expose host processes or inter-process communication resources.",
+			Recommendation: "Disable hostNetwork, hostPID, and hostIPC unless explicitly required. Where required, restrict the workload to trusted namespaces and apply strong admission and node isolation controls.",
+			Evidence: map[string]any{
+				"namespace":     pod.Namespace,
+				"pod":           pod.Name,
+				"host_network":  pod.HostNetwork,
+				"host_pid":      pod.HostPID,
+				"host_ipc":      pod.HostIPC,
+				"enabled_modes": enabledModes,
+			},
+		})
+	}
+}
+
+// checkKubernetesPrivilegedContainers reports containers explicitly configured
+// to run in privileged mode. Unset security settings are not treated as true.
+func checkKubernetesPrivilegedContainers(report *Report, k8s *k8sinventory.Inventory) {
+	for _, pod := range k8s.Pods {
+		for _, container := range pod.Containers {
+			if container.SecurityContext == nil ||
+				container.SecurityContext.Privileged == nil ||
+				!*container.SecurityContext.Privileged {
+				continue
+			}
+
+			asset := pod.Namespace + "/" + pod.Name + "/" + container.Name
+			containerType := "container"
+			if container.Init {
+				containerType = "init container"
+			}
+
+			report.Add(Finding{
+				ID:             "K8S010",
+				Category:       "kubernetes",
+				Asset:          asset,
+				Status:         StatusCritical,
+				Severity:       "high",
+				Message:        fmt.Sprintf("%s %s is explicitly configured to run in privileged mode.", containerType, asset),
+				Description:    "Privileged containers receive elevated access to the host and can weaken the isolation provided by the container runtime.",
+				Recommendation: "Remove privileged mode unless it is strictly required. Where elevated access is necessary, isolate the workload and apply the minimum required Linux capabilities and host permissions.",
+				Evidence: map[string]any{
+					"namespace":  pod.Namespace,
+					"pod":        pod.Name,
+					"container":  container.Name,
+					"init":       container.Init,
+					"privileged": true,
+				},
+			})
+		}
+	}
+}
+
+// checkKubernetesHostPathVolumes reports pod volumes that expose paths on
+// the Kubernetes node to workloads. Findings are aggregated per pod/volume.
+func checkKubernetesHostPathVolumes(report *Report, k8s *k8sinventory.Inventory) {
+	for _, pod := range k8s.Pods {
+		for _, volume := range pod.HostPathVolumes {
+			mounts := make([]map[string]any, 0)
+			hasWritableMount := false
+
+			for _, container := range pod.Containers {
+				for _, mount := range container.Mounts {
+					if mount.VolumeName != volume.Name {
+						continue
+					}
+
+					mounts = append(mounts, map[string]any{
+						"container":  container.Name,
+						"init":       container.Init,
+						"mount_path": mount.MountPath,
+						"read_only":  mount.ReadOnly,
+					})
+
+					if !mount.ReadOnly {
+						hasWritableMount = true
+					}
+				}
+			}
+
+			status := StatusWarning
+			severity := "low"
+			access := "declared but not mounted by an observed container"
+
+			if hasWritableMount {
+				status = StatusCritical
+				severity = "high"
+				access = "mounted with write access"
+			} else if len(mounts) > 0 {
+				severity = "medium"
+				access = "mounted read-only"
+			}
+
+			asset := pod.Namespace + "/" + pod.Name + "/" + volume.Name
+
+			report.Add(Finding{
+				ID:             "K8S011",
+				Category:       "kubernetes",
+				Asset:          asset,
+				Status:         status,
+				Severity:       severity,
+				Message:        fmt.Sprintf("Pod %s exposes node HostPath %s (%s).", pod.Namespace+"/"+pod.Name, volume.Path, access),
+				Description:    "HostPath volumes expose parts of the Kubernetes node filesystem to a pod. Writable access can allow a workload to modify host files; read-only access still exposes host data and sensitive paths.",
+				Recommendation: "Avoid HostPath volumes where possible. Prefer PersistentVolumes or other workload storage mechanisms. If HostPath is required, restrict the host path, mount it read-only, and limit access to trusted workloads.",
+				Evidence: map[string]any{
+					"namespace":   pod.Namespace,
+					"pod":         pod.Name,
+					"volume_name": volume.Name,
+					"host_path":   volume.Path,
+					"volume_type": volume.Type,
+					"mounted":     len(mounts) > 0,
+					"writable":    hasWritableMount,
+					"mounts":      mounts,
+				},
+			})
+		}
 	}
 }
 

@@ -1,6 +1,7 @@
 package checks
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/inventory"
@@ -398,5 +399,557 @@ func TestCheckKubernetesUnknownCollectionStatusIsIncomplete(t *testing.T) {
 	}
 	if unknown["pods"] != `unrecognized status: "unknown"` {
 		t.Errorf("unexpected unknown status evidence: %v", unknown)
+	}
+}
+
+func TestCheckKubernetesPrivilegedContainers(t *testing.T) {
+	r := NewReport()
+	inv := kubernetesTestInventory()
+	privileged := true
+
+	inv.Kubernetes.Pods = []k8sinventory.Pod{
+		{
+			Name:      "api",
+			Namespace: "production",
+			Containers: []k8sinventory.ContainerResource{
+				{
+					Name: "web",
+					SecurityContext: &k8sinventory.ContainerSecurityContext{
+						Privileged: &privileged,
+					},
+				},
+			},
+		},
+	}
+
+	checkKubernetes(&r, inv)
+
+	f := findKubernetesFinding(t, r, "K8S010")
+	if f.Status != StatusCritical {
+		t.Errorf("expected critical status, got %q", f.Status)
+	}
+	if f.Severity != "high" {
+		t.Errorf("expected high severity, got %q", f.Severity)
+	}
+	if f.Asset != "production/api/web" {
+		t.Errorf("unexpected asset: %q", f.Asset)
+	}
+	if f.Evidence["privileged"] != true {
+		t.Errorf("expected privileged=true evidence, got %v", f.Evidence["privileged"])
+	}
+	if r.Summary.Critical != 1 {
+		t.Errorf("expected one critical finding, got %d", r.Summary.Critical)
+	}
+	if r.OverallStatus != StatusCritical {
+		t.Errorf("expected critical overall status, got %q", r.OverallStatus)
+	}
+
+	if len(r.Coverage) == 0 {
+		t.Fatal("expected workload security coverage")
+	}
+	coverage := r.Coverage[len(r.Coverage)-1]
+	if coverage.Category != "workload_security" || coverage.Status != CoverageCompleted {
+		t.Errorf("unexpected workload security coverage: %+v", coverage)
+	}
+	if coverage.ResourceCount != 1 {
+		t.Errorf("expected one assessed pod, got %d", coverage.ResourceCount)
+	}
+}
+
+func TestCheckKubernetesPrivilegedContainersIgnoresFalseAndUnset(t *testing.T) {
+	r := NewReport()
+	inv := kubernetesTestInventory()
+	notPrivileged := false
+
+	inv.Kubernetes.Pods = []k8sinventory.Pod{
+		{
+			Name:      "api",
+			Namespace: "production",
+			Containers: []k8sinventory.ContainerResource{
+				{
+					Name: "web",
+					SecurityContext: &k8sinventory.ContainerSecurityContext{
+						Privileged: &notPrivileged,
+					},
+				},
+				{
+					Name:            "worker",
+					SecurityContext: &k8sinventory.ContainerSecurityContext{},
+				},
+				{
+					Name: "sidecar",
+				},
+			},
+		},
+	}
+
+	checkKubernetes(&r, inv)
+
+	for _, finding := range r.Findings {
+		if finding.ID == "K8S010" {
+			t.Errorf("unexpected privileged-container finding: %+v", finding)
+		}
+	}
+}
+
+func TestCheckKubernetesPrivilegedContainersWithIncompletePodCollection(t *testing.T) {
+	r := NewReport()
+	inv := kubernetesTestInventory()
+	privileged := true
+
+	status := kubernetesCollectionStatus()
+	status["pods"] = k8sinventory.CollectionResult{
+		Status: k8sinventory.CollectionFailed,
+		Error:  "partial pod collection",
+	}
+	inv.Kubernetes.CollectionStatus = status
+	inv.Kubernetes.Pods = []k8sinventory.Pod{
+		{
+			Name:      "api",
+			Namespace: "production",
+			Containers: []k8sinventory.ContainerResource{
+				{
+					Name: "web",
+					SecurityContext: &k8sinventory.ContainerSecurityContext{
+						Privileged: &privileged,
+					},
+				},
+			},
+		},
+	}
+
+	checkKubernetes(&r, inv)
+
+	f := findKubernetesFinding(t, r, "K8S010")
+	if f.Status != StatusCritical {
+		t.Errorf("expected observed privileged container to remain critical, got %q", f.Status)
+	}
+
+	if len(r.Coverage) == 0 {
+		t.Fatal("expected workload security coverage")
+	}
+	coverage := r.Coverage[len(r.Coverage)-1]
+	if coverage.Status != CoveragePartial {
+		t.Errorf("expected partial workload security coverage, got %q", coverage.Status)
+	}
+}
+
+func TestCheckKubernetesHostPathVolumes(t *testing.T) {
+	tests := []struct {
+		name           string
+		mounts         []k8sinventory.ContainerMount
+		wantStatus     Status
+		wantSeverity   string
+		wantReadOnly   bool
+		wantMountCount int
+	}{
+		{
+			name: "writable mount",
+			mounts: []k8sinventory.ContainerMount{
+				{VolumeName: "host-data", MountPath: "/data", ReadOnly: false},
+			},
+			wantStatus: StatusCritical, wantSeverity: "high",
+			wantReadOnly: false, wantMountCount: 1,
+		},
+		{
+			name: "read-only mount",
+			mounts: []k8sinventory.ContainerMount{
+				{VolumeName: "host-data", MountPath: "/data", ReadOnly: true},
+			},
+			wantStatus: StatusWarning, wantSeverity: "medium",
+			wantReadOnly: true, wantMountCount: 1,
+		},
+		{
+			name:       "unmounted volume",
+			mounts:     nil,
+			wantStatus: StatusWarning, wantSeverity: "low",
+			wantMountCount: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := NewReport()
+			inv := kubernetesTestInventory()
+			inv.Kubernetes.Pods = []k8sinventory.Pod{
+				{
+					Name:      "api",
+					Namespace: "production",
+					HostPathVolumes: []k8sinventory.HostPathVolume{
+						{Name: "host-data", Path: "/var/lib/app", Type: "Directory"},
+					},
+					Containers: []k8sinventory.ContainerResource{
+						{Name: "web", Mounts: tt.mounts},
+					},
+				},
+			}
+
+			checkKubernetes(&r, inv)
+
+			f := findKubernetesFinding(t, r, "K8S011")
+			if f.Status != tt.wantStatus {
+				t.Errorf("expected status %q, got %q", tt.wantStatus, f.Status)
+			}
+			if f.Severity != tt.wantSeverity {
+				t.Errorf("expected severity %q, got %q", tt.wantSeverity, f.Severity)
+			}
+			if f.Asset != "production/api/host-data" {
+				t.Errorf("unexpected asset: %q", f.Asset)
+			}
+			if f.Evidence["host_path"] != "/var/lib/app" {
+				t.Errorf("unexpected host_path evidence: %v", f.Evidence["host_path"])
+			}
+			if mounts, ok := f.Evidence["mounts"].([]map[string]any); !ok || len(mounts) != tt.wantMountCount {
+				t.Errorf("expected %d mount evidence entries, got %#v", tt.wantMountCount, f.Evidence["mounts"])
+			}
+		})
+	}
+}
+
+func TestCheckKubernetesHostPathVolumeAggregatesMounts(t *testing.T) {
+	r := NewReport()
+	inv := kubernetesTestInventory()
+	inv.Kubernetes.Pods = []k8sinventory.Pod{
+		{
+			Name:      "api",
+			Namespace: "production",
+			HostPathVolumes: []k8sinventory.HostPathVolume{
+				{Name: "host-data", Path: "/var/lib/app", Type: "Directory"},
+			},
+			Containers: []k8sinventory.ContainerResource{
+				{
+					Name: "web",
+					Mounts: []k8sinventory.ContainerMount{
+						{VolumeName: "host-data", MountPath: "/data", ReadOnly: true},
+					},
+				},
+				{
+					Name: "init-setup",
+					Init: true,
+					Mounts: []k8sinventory.ContainerMount{
+						{VolumeName: "host-data", MountPath: "/setup", ReadOnly: false},
+					},
+				},
+			},
+		},
+	}
+
+	checkKubernetes(&r, inv)
+
+	f := findKubernetesFinding(t, r, "K8S011")
+	if f.Status != StatusCritical || f.Severity != "high" {
+		t.Errorf("writable mount should take precedence, got status=%q severity=%q", f.Status, f.Severity)
+	}
+	mounts, ok := f.Evidence["mounts"].([]map[string]any)
+	if !ok {
+		t.Fatalf("expected structured mount evidence, got %T", f.Evidence["mounts"])
+	}
+	if len(mounts) != 2 {
+		t.Fatalf("expected two aggregated mounts, got %d", len(mounts))
+	}
+}
+
+func TestCheckKubernetesHostNamespaceSharing(t *testing.T) {
+	tests := []struct {
+		name        string
+		hostNet     bool
+		hostPID     bool
+		hostIPC     bool
+		wantStatus  Status
+		wantModes   []string
+		wantFinding bool
+	}{
+		{
+			name:        "host network only",
+			hostNet:     true,
+			wantStatus:  StatusWarning,
+			wantModes:   []string{"hostNetwork"},
+			wantFinding: true,
+		},
+		{
+			name:        "host PID only",
+			hostPID:     true,
+			wantStatus:  StatusCritical,
+			wantModes:   []string{"hostPID"},
+			wantFinding: true,
+		},
+		{
+			name:        "host IPC only",
+			hostIPC:     true,
+			wantStatus:  StatusCritical,
+			wantModes:   []string{"hostIPC"},
+			wantFinding: true,
+		},
+		{
+			name:        "multiple host namespaces",
+			hostNet:     true,
+			hostPID:     true,
+			hostIPC:     true,
+			wantStatus:  StatusCritical,
+			wantModes:   []string{"hostNetwork", "hostPID", "hostIPC"},
+			wantFinding: true,
+		},
+		{
+			name:        "no host namespace sharing",
+			wantFinding: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := NewReport()
+			inv := kubernetesTestInventory()
+			inv.Kubernetes.Pods = []k8sinventory.Pod{
+				{
+					Name:        "api",
+					Namespace:   "production",
+					HostNetwork: tt.hostNet,
+					HostPID:     tt.hostPID,
+					HostIPC:     tt.hostIPC,
+				},
+			}
+
+			checkKubernetes(&r, inv)
+
+			var finding *Finding
+			for i := range r.Findings {
+				if r.Findings[i].ID == "K8S012" {
+					finding = &r.Findings[i]
+					break
+				}
+			}
+
+			if !tt.wantFinding {
+				if finding != nil {
+					t.Fatalf("expected no K8S012 finding, got %+v", *finding)
+				}
+				return
+			}
+
+			if finding == nil {
+				t.Fatal("expected K8S012 finding")
+			}
+			if finding.Asset != "production/api" {
+				t.Errorf("unexpected asset: %q", finding.Asset)
+			}
+			if finding.Status != tt.wantStatus {
+				t.Errorf("expected status %q, got %q", tt.wantStatus, finding.Status)
+			}
+			if !reflect.DeepEqual(finding.Evidence["enabled_modes"], tt.wantModes) {
+				t.Errorf("expected enabled modes %v, got %v", tt.wantModes, finding.Evidence["enabled_modes"])
+			}
+			if finding.Evidence["host_network"] != tt.hostNet ||
+				finding.Evidence["host_pid"] != tt.hostPID ||
+				finding.Evidence["host_ipc"] != tt.hostIPC {
+				t.Errorf("unexpected namespace evidence: %#v", finding.Evidence)
+			}
+		})
+	}
+}
+
+func TestCheckKubernetesRootExecution(t *testing.T) {
+	rootUID := int64(0)
+	nonRootUID := int64(1000)
+	runAsNonRootTrue := true
+	runAsNonRootFalse := false
+
+	tests := []struct {
+		name         string
+		podSecurity  *k8sinventory.PodSecurityContext
+		containerSec *k8sinventory.ContainerSecurityContext
+		runtimeUser  *k8sinventory.RuntimeUser
+		wantFinding  bool
+		wantStatus   Status
+		wantSeverity string
+		wantReason   string
+	}{
+		{
+			name:         "container configured UID zero",
+			containerSec: &k8sinventory.ContainerSecurityContext{RunAsUser: &rootUID},
+			wantFinding:  true, wantStatus: StatusCritical, wantSeverity: "high",
+			wantReason: "configured_uid_zero",
+		},
+		{
+			name:        "pod configured UID zero",
+			podSecurity: &k8sinventory.PodSecurityContext{RunAsUser: &rootUID},
+			wantFinding: true, wantStatus: StatusCritical, wantSeverity: "high",
+			wantReason: "configured_uid_zero",
+		},
+		{
+			name:        "runtime UID zero",
+			runtimeUser: &k8sinventory.RuntimeUser{UID: 0, GID: 0},
+			wantFinding: true, wantStatus: StatusCritical, wantSeverity: "high",
+			wantReason: "runtime_uid_zero",
+		},
+		{
+			name:         "explicit run as non root false",
+			containerSec: &k8sinventory.ContainerSecurityContext{RunAsNonRoot: &runAsNonRootFalse},
+			wantFinding:  true, wantStatus: StatusWarning, wantSeverity: "medium",
+			wantReason: "run_as_non_root_disabled",
+		},
+		{
+			name:        "missing enforcement and unknown runtime UID",
+			wantFinding: true, wantStatus: StatusWarning, wantSeverity: "low",
+			wantReason: "non_root_not_enforced",
+		},
+		{
+			name:         "explicit non root true",
+			containerSec: &k8sinventory.ContainerSecurityContext{RunAsNonRoot: &runAsNonRootTrue},
+			wantFinding:  false,
+		},
+		{
+			name:         "configured nonzero UID",
+			containerSec: &k8sinventory.ContainerSecurityContext{RunAsUser: &nonRootUID},
+			wantFinding:  false,
+		},
+		{
+			name:         "container nonzero UID overrides pod zero UID",
+			podSecurity:  &k8sinventory.PodSecurityContext{RunAsUser: &rootUID},
+			containerSec: &k8sinventory.ContainerSecurityContext{RunAsUser: &nonRootUID},
+			wantFinding:  false,
+		},
+		{
+			name:         "runtime root overrides non root policy",
+			containerSec: &k8sinventory.ContainerSecurityContext{RunAsNonRoot: &runAsNonRootTrue},
+			runtimeUser:  &k8sinventory.RuntimeUser{UID: 0, GID: 0},
+			wantFinding:  true, wantStatus: StatusCritical, wantSeverity: "high",
+			wantReason: "runtime_uid_zero",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := NewReport()
+			inv := kubernetesTestInventory()
+			inv.Kubernetes.Pods = []k8sinventory.Pod{
+				{
+					Name:            "api",
+					Namespace:       "production",
+					SecurityContext: tt.podSecurity,
+					Containers: []k8sinventory.ContainerResource{
+						{
+							Name:            "web",
+							SecurityContext: tt.containerSec,
+							RuntimeUser:     tt.runtimeUser,
+						},
+					},
+				},
+			}
+
+			checkKubernetes(&r, inv)
+
+			var finding *Finding
+			for i := range r.Findings {
+				if r.Findings[i].ID == "K8S013" {
+					finding = &r.Findings[i]
+					break
+				}
+			}
+
+			if !tt.wantFinding {
+				if finding != nil {
+					t.Fatalf("expected no K8S013 finding, got %+v", *finding)
+				}
+				return
+			}
+
+			if finding == nil {
+				t.Fatal("expected K8S013 finding")
+			}
+			if finding.Status != tt.wantStatus || finding.Severity != tt.wantSeverity {
+				t.Errorf("expected status=%q severity=%q, got status=%q severity=%q",
+					tt.wantStatus, tt.wantSeverity, finding.Status, finding.Severity)
+			}
+			if finding.Evidence["reason"] != tt.wantReason {
+				t.Errorf("expected reason %q, got %v", tt.wantReason, finding.Evidence["reason"])
+			}
+			if finding.Asset != "production/api/web" {
+				t.Errorf("unexpected asset: %q", finding.Asset)
+			}
+		})
+	}
+}
+
+func TestCheckKubernetesDangerousCapabilities(t *testing.T) {
+	tests := []struct {
+		name         string
+		add          []string
+		drop         []string
+		init         bool
+		wantFinding  bool
+		wantStatus   Status
+		wantSeverity string
+	}{
+		{name: "SYS_ADMIN is critical", add: []string{"SYS_ADMIN"}, wantFinding: true, wantStatus: StatusCritical, wantSeverity: "high"},
+		{name: "CAP prefix is normalized", add: []string{"CAP_SYS_ADMIN"}, wantFinding: true, wantStatus: StatusCritical, wantSeverity: "high"},
+		{name: "SYS_MODULE is critical", add: []string{"SYS_MODULE"}, wantFinding: true, wantStatus: StatusCritical, wantSeverity: "high"},
+		{name: "SYS_RAWIO is critical", add: []string{"SYS_RAWIO"}, wantFinding: true, wantStatus: StatusCritical, wantSeverity: "high"},
+		{name: "SYS_PTRACE is critical", add: []string{"SYS_PTRACE"}, wantFinding: true, wantStatus: StatusCritical, wantSeverity: "high"},
+		{name: "NET_ADMIN is high risk", add: []string{"NET_ADMIN"}, wantFinding: true, wantStatus: StatusWarning, wantSeverity: "high"},
+		{name: "DAC_OVERRIDE is high risk", add: []string{"DAC_OVERRIDE"}, wantFinding: true, wantStatus: StatusWarning, wantSeverity: "high"},
+		{name: "ordinary addition is medium risk", add: []string{"CHOWN"}, wantFinding: true, wantStatus: StatusWarning, wantSeverity: "medium"},
+		{name: "drop all without additions is clean", drop: []string{"ALL"}, wantFinding: false},
+		{name: "drop all does not cancel dangerous addition", add: []string{"SYS_ADMIN"}, drop: []string{"ALL"}, wantFinding: true, wantStatus: StatusCritical, wantSeverity: "high"},
+		{name: "init container is assessed", add: []string{"NET_RAW"}, init: true, wantFinding: true, wantStatus: StatusWarning, wantSeverity: "high"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := NewReport()
+			inv := kubernetesTestInventory()
+			inv.Kubernetes.Pods = []k8sinventory.Pod{
+				{
+					Name:      "api",
+					Namespace: "production",
+					Containers: []k8sinventory.ContainerResource{
+						{
+							Name: "web",
+							Init: tt.init,
+							SecurityContext: &k8sinventory.ContainerSecurityContext{
+								CapabilitiesAdd:  tt.add,
+								CapabilitiesDrop: tt.drop,
+							},
+						},
+					},
+				},
+			}
+
+			checkKubernetes(&r, inv)
+
+			var findings []Finding
+			for _, finding := range r.Findings {
+				if finding.ID == "K8S014" {
+					findings = append(findings, finding)
+				}
+			}
+
+			if !tt.wantFinding {
+				if len(findings) != 0 {
+					t.Fatalf("expected no K8S014 finding, got %+v", findings)
+				}
+				return
+			}
+
+			if len(findings) != 1 {
+				t.Fatalf("expected one K8S014 finding, got %d: %+v", len(findings), findings)
+			}
+			finding := findings[0]
+			if finding.Status != tt.wantStatus || finding.Severity != tt.wantSeverity {
+				t.Errorf("expected status=%q severity=%q, got status=%q severity=%q",
+					tt.wantStatus, tt.wantSeverity, finding.Status, finding.Severity)
+			}
+			if finding.Asset != "production/api/web" {
+				t.Errorf("unexpected asset: %q", finding.Asset)
+			}
+			if finding.Evidence["init"] != tt.init {
+				t.Errorf("expected init=%v in evidence, got %v", tt.init, finding.Evidence["init"])
+			}
+			if _, ok := finding.Evidence["added_capabilities"]; !ok {
+				t.Error("expected added_capabilities evidence")
+			}
+			if _, ok := finding.Evidence["dropped_capabilities"]; !ok {
+				t.Error("expected dropped_capabilities evidence")
+			}
+		})
 	}
 }
