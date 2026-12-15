@@ -83,6 +83,9 @@ func checkKubernetes(report *Report, inv *inventory.Inventory) {
 	checkKubernetesDeployments(report, k8s)
 	checkKubernetesServices(report, k8s)
 	checkKubernetesWorkloadSecurity(report, k8s)
+	checkKubernetesRBACSecurity(report, k8s)
+	checkKubernetesAnonymousAccessSecurity(report, k8s)
+	checkKubernetesServiceAccountSecurity(report, k8s)
 }
 
 // kubernetesResourceCollected determines whether a specific resource was
@@ -135,11 +138,16 @@ func checkKubernetesCollection(report *Report, k8s *k8sinventory.Inventory) {
 	expectedResources := []string{
 		"nodes",
 		"namespaces",
+		"service_accounts",
 		"pods",
 		"deployments",
 		"services",
 		"persistent_volumes",
 		"storage_classes",
+		"roles",
+		"cluster_roles",
+		"role_bindings",
+		"cluster_role_bindings",
 	}
 
 	failed := make(map[string]string)

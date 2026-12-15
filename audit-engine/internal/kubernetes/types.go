@@ -22,13 +22,18 @@ type Inventory struct {
 	Error           string    `json:"error,omitempty"`
 	CollectedAt     time.Time `json:"collected_at,omitempty"`
 
-	Nodes             []Node             `json:"nodes,omitempty"`
-	Namespaces        []Namespace        `json:"namespaces,omitempty"`
-	Pods              []Pod              `json:"pods,omitempty"`
-	Deployments       []Deployment       `json:"deployments,omitempty"`
-	Services          []Service          `json:"services,omitempty"`
-	PersistentVolumes []PersistentVolume `json:"persistent_volumes,omitempty"`
-	StorageClasses    []StorageClass     `json:"storage_classes,omitempty"`
+	Nodes               []Node               `json:"nodes,omitempty"`
+	Namespaces          []Namespace          `json:"namespaces,omitempty"`
+	ServiceAccounts     []ServiceAccount     `json:"service_accounts,omitempty"`
+	Pods                []Pod                `json:"pods,omitempty"`
+	Deployments         []Deployment         `json:"deployments,omitempty"`
+	Services            []Service            `json:"services,omitempty"`
+	PersistentVolumes   []PersistentVolume   `json:"persistent_volumes,omitempty"`
+	StorageClasses      []StorageClass       `json:"storage_classes,omitempty"`
+	Roles               []Role               `json:"roles,omitempty"`
+	ClusterRoles        []ClusterRole        `json:"cluster_roles,omitempty"`
+	RoleBindings        []RoleBinding        `json:"role_bindings,omitempty"`
+	ClusterRoleBindings []ClusterRoleBinding `json:"cluster_role_bindings,omitempty"`
 
 	CollectionStatus map[string]CollectionResult `json:"collection_status,omitempty"`
 	CollectionErrors []string                    `json:"collection_errors,omitempty"`
@@ -85,6 +90,14 @@ type ContainerResource struct {
 type Namespace struct {
 	Name   string `json:"name"`
 	Status string `json:"status"`
+}
+
+// ServiceAccount records an account's identity and token-related configuration.
+type ServiceAccount struct {
+	Name                         string   `json:"name"`
+	Namespace                    string   `json:"namespace"`
+	AutomountServiceAccountToken *bool    `json:"automount_service_account_token,omitempty"`
+	ImagePullSecrets             []string `json:"image_pull_secrets,omitempty"`
 }
 
 // SeccompProfile records the configured Linux seccomp profile.
@@ -197,4 +210,56 @@ type StorageClass struct {
 	Provisioner       string `json:"provisioner"`
 	ReclaimPolicy     string `json:"reclaim_policy,omitempty"`
 	VolumeBindingMode string `json:"volume_binding_mode,omitempty"`
+}
+
+// RBACPolicyRule preserves the permissions declared by a Role or ClusterRole.
+type RBACPolicyRule struct {
+	Verbs           []string `json:"verbs,omitempty"`
+	APIGroups       []string `json:"api_groups,omitempty"`
+	Resources       []string `json:"resources,omitempty"`
+	ResourceNames   []string `json:"resource_names,omitempty"`
+	NonResourceURLs []string `json:"non_resource_urls,omitempty"`
+}
+
+// Role represents a namespaced Kubernetes RBAC Role.
+type Role struct {
+	Name      string           `json:"name"`
+	Namespace string           `json:"namespace"`
+	Rules     []RBACPolicyRule `json:"rules,omitempty"`
+}
+
+// ClusterRole represents a cluster-scoped Kubernetes RBAC ClusterRole.
+type ClusterRole struct {
+	Name  string           `json:"name"`
+	Rules []RBACPolicyRule `json:"rules,omitempty"`
+}
+
+// RBACSubject identifies a user, group, or ServiceAccount granted permissions.
+type RBACSubject struct {
+	Kind      string `json:"kind"`
+	APIGroup  string `json:"api_group,omitempty"`
+	Name      string `json:"name"`
+	Namespace string `json:"namespace,omitempty"`
+}
+
+// RBACRoleRef identifies the Role or ClusterRole referenced by a binding.
+type RBACRoleRef struct {
+	APIGroup string `json:"api_group"`
+	Kind     string `json:"kind"`
+	Name     string `json:"name"`
+}
+
+// RoleBinding represents a namespaced binding to a Role or ClusterRole.
+type RoleBinding struct {
+	Name      string        `json:"name"`
+	Namespace string        `json:"namespace"`
+	RoleRef   RBACRoleRef   `json:"role_ref"`
+	Subjects  []RBACSubject `json:"subjects,omitempty"`
+}
+
+// ClusterRoleBinding represents a cluster-wide binding to a ClusterRole.
+type ClusterRoleBinding struct {
+	Name     string        `json:"name"`
+	RoleRef  RBACRoleRef   `json:"role_ref"`
+	Subjects []RBACSubject `json:"subjects,omitempty"`
 }

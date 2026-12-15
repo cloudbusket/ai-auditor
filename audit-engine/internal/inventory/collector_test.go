@@ -27,11 +27,16 @@ func TestInitializeKubernetesCollectionStatus(t *testing.T) {
 	expectedResources := []string{
 		"nodes",
 		"namespaces",
+		"service_accounts",
 		"pods",
 		"deployments",
 		"services",
 		"persistent_volumes",
 		"storage_classes",
+		"roles",
+		"cluster_roles",
+		"role_bindings",
+		"cluster_role_bindings",
 	}
 
 	if len(inv.CollectionStatus) != len(expectedResources) {
@@ -57,6 +62,41 @@ func TestInitializeKubernetesCollectionStatus(t *testing.T) {
 				result.Status,
 			)
 		}
+	}
+}
+
+func TestCollectKubernetesResourcesServiceAccountFailureIsIndependent(t *testing.T) {
+	client := newFakeKubernetesClient()
+
+	client.Clientset.(*fake.Clientset).PrependReactor(
+		"list",
+		"serviceaccounts",
+		func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, fmt.Errorf("simulated ServiceAccount API failure")
+		},
+	)
+
+	inv := &k8sinventory.Inventory{}
+	initializeKubernetesCollectionStatus(inv)
+	collectKubernetesResources(client, inv)
+
+	serviceAccounts := inv.CollectionStatus["service_accounts"]
+	if serviceAccounts.Status != k8sinventory.CollectionFailed {
+		t.Errorf("expected ServiceAccount collection failure, got %q", serviceAccounts.Status)
+	}
+	if !strings.Contains(serviceAccounts.Error, "simulated ServiceAccount API failure") {
+		t.Errorf("unexpected ServiceAccount error: %q", serviceAccounts.Error)
+	}
+
+	for _, resource := range []string{"roles", "cluster_roles", "role_bindings", "cluster_role_bindings", "pods"} {
+		result := inv.CollectionStatus[resource]
+		if result.Status != k8sinventory.CollectionSuccess {
+			t.Errorf("expected %s collection success, got %q (error: %s)", resource, result.Status, result.Error)
+		}
+	}
+
+	if len(inv.CollectionErrors) != 1 {
+		t.Errorf("expected one collection error, got %v", inv.CollectionErrors)
 	}
 }
 
@@ -145,6 +185,41 @@ func TestCollectKubernetesResourcesStorageClassFailureIsIndependent(t *testing.T
 	}
 	if !strings.Contains(sc.Error, "simulated storage class API failure") {
 		t.Errorf("unexpected StorageClass error: %q", sc.Error)
+	}
+
+	if len(inv.CollectionErrors) != 1 {
+		t.Errorf("expected one collection error, got %v", inv.CollectionErrors)
+	}
+}
+
+func TestCollectKubernetesResourcesRBACFailureIsIndependent(t *testing.T) {
+	client := newFakeKubernetesClient()
+
+	client.Clientset.(*fake.Clientset).PrependReactor(
+		"list",
+		"roles",
+		func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, fmt.Errorf("simulated Role API failure")
+		},
+	)
+
+	inv := &k8sinventory.Inventory{}
+	initializeKubernetesCollectionStatus(inv)
+	collectKubernetesResources(client, inv)
+
+	roles := inv.CollectionStatus["roles"]
+	if roles.Status != k8sinventory.CollectionFailed {
+		t.Errorf("expected Role collection failure, got %q", roles.Status)
+	}
+	if !strings.Contains(roles.Error, "simulated Role API failure") {
+		t.Errorf("unexpected Role error: %q", roles.Error)
+	}
+
+	for _, resource := range []string{"cluster_roles", "role_bindings", "cluster_role_bindings"} {
+		result := inv.CollectionStatus[resource]
+		if result.Status != k8sinventory.CollectionSuccess {
+			t.Errorf("expected %s collection success, got %q (error: %s)", resource, result.Status, result.Error)
+		}
 	}
 
 	if len(inv.CollectionErrors) != 1 {

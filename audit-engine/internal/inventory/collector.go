@@ -62,11 +62,16 @@ func initializeKubernetesCollectionStatus(inv *k8sinventory.Inventory) {
 	resources := []string{
 		"nodes",
 		"namespaces",
+		"service_accounts",
 		"pods",
 		"deployments",
 		"services",
 		"persistent_volumes",
 		"storage_classes",
+		"roles",
+		"cluster_roles",
+		"role_bindings",
+		"cluster_role_bindings",
 	}
 
 	inv.CollectionStatus = make(map[string]k8sinventory.CollectionResult, len(resources))
@@ -87,11 +92,16 @@ func collectKubernetesResources(client *k8sinventory.Client, inv *k8sinventory.I
 	collectors := []namedCollector{
 		{"nodes", k8sinventory.CollectNodes},
 		{"namespaces", k8sinventory.CollectNamespaces},
+		{"service_accounts", k8sinventory.CollectServiceAccounts},
 		{"pods", k8sinventory.CollectPods},
 		{"deployments", k8sinventory.CollectDeployments},
 		{"services", k8sinventory.CollectServices},
 		{"persistent_volumes", k8sinventory.CollectPersistentVolumes},
 		{"storage_classes", k8sinventory.CollectStorageClasses},
+		{"roles", k8sinventory.CollectRoles},
+		{"cluster_roles", k8sinventory.CollectClusterRoles},
+		{"role_bindings", k8sinventory.CollectRoleBindings},
+		{"cluster_role_bindings", k8sinventory.CollectClusterRoleBindings},
 	}
 
 	if inv.CollectionStatus == nil {

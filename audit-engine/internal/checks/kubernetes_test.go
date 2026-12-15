@@ -251,13 +251,18 @@ func TestCheckKubernetesIncompleteInventoryDoesNotReportCleanResults(t *testing.
 
 func kubernetesCollectionStatus() map[string]k8sinventory.CollectionResult {
 	return map[string]k8sinventory.CollectionResult{
-		"nodes":              {Status: k8sinventory.CollectionSuccess},
-		"namespaces":         {Status: k8sinventory.CollectionSuccess},
-		"pods":               {Status: k8sinventory.CollectionSuccess},
-		"deployments":        {Status: k8sinventory.CollectionSuccess},
-		"services":           {Status: k8sinventory.CollectionSuccess},
-		"persistent_volumes": {Status: k8sinventory.CollectionSuccess},
-		"storage_classes":    {Status: k8sinventory.CollectionSuccess},
+		"nodes":                 {Status: k8sinventory.CollectionSuccess},
+		"namespaces":            {Status: k8sinventory.CollectionSuccess},
+		"service_accounts":      {Status: k8sinventory.CollectionSuccess},
+		"pods":                  {Status: k8sinventory.CollectionSuccess},
+		"deployments":           {Status: k8sinventory.CollectionSuccess},
+		"services":              {Status: k8sinventory.CollectionSuccess},
+		"persistent_volumes":    {Status: k8sinventory.CollectionSuccess},
+		"storage_classes":       {Status: k8sinventory.CollectionSuccess},
+		"roles":                 {Status: k8sinventory.CollectionSuccess},
+		"cluster_roles":         {Status: k8sinventory.CollectionSuccess},
+		"role_bindings":         {Status: k8sinventory.CollectionSuccess},
+		"cluster_role_bindings": {Status: k8sinventory.CollectionSuccess},
 	}
 }
 
@@ -444,12 +449,18 @@ func TestCheckKubernetesPrivilegedContainers(t *testing.T) {
 		t.Errorf("expected critical overall status, got %q", r.OverallStatus)
 	}
 
-	if len(r.Coverage) == 0 {
+	var coverage *Coverage
+	for i := range r.Coverage {
+		if r.Coverage[i].Category == "workload_security" {
+			coverage = &r.Coverage[i]
+			break
+		}
+	}
+	if coverage == nil {
 		t.Fatal("expected workload security coverage")
 	}
-	coverage := r.Coverage[len(r.Coverage)-1]
-	if coverage.Category != "workload_security" || coverage.Status != CoverageCompleted {
-		t.Errorf("unexpected workload security coverage: %+v", coverage)
+	if coverage.Status != CoverageCompleted {
+		t.Errorf("unexpected workload security coverage: %+v", *coverage)
 	}
 	if coverage.ResourceCount != 1 {
 		t.Errorf("expected one assessed pod, got %d", coverage.ResourceCount)
@@ -525,10 +536,16 @@ func TestCheckKubernetesPrivilegedContainersWithIncompletePodCollection(t *testi
 		t.Errorf("expected observed privileged container to remain critical, got %q", f.Status)
 	}
 
-	if len(r.Coverage) == 0 {
+	var coverage *Coverage
+	for i := range r.Coverage {
+		if r.Coverage[i].Category == "workload_security" {
+			coverage = &r.Coverage[i]
+			break
+		}
+	}
+	if coverage == nil {
 		t.Fatal("expected workload security coverage")
 	}
-	coverage := r.Coverage[len(r.Coverage)-1]
 	if coverage.Status != CoveragePartial {
 		t.Errorf("expected partial workload security coverage, got %q", coverage.Status)
 	}
