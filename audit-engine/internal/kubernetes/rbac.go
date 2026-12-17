@@ -9,6 +9,17 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+func copyRBACMetadata(values map[string]string) map[string]string {
+	if values == nil {
+		return nil
+	}
+	copied := make(map[string]string, len(values))
+	for key, value := range values {
+		copied[key] = value
+	}
+	return copied
+}
+
 func CollectRoles(client *Client, inv *Inventory) error {
 	if client == nil || client.Clientset == nil {
 		return fmt.Errorf("Kubernetes client is not initialized")
@@ -28,9 +39,12 @@ func CollectRoles(client *Client, inv *Inventory) error {
 	inv.Roles = make([]Role, 0, len(roles.Items))
 	for _, item := range roles.Items {
 		inv.Roles = append(inv.Roles, Role{
-			Name:      item.Name,
-			Namespace: item.Namespace,
-			Rules:     convertRBACPolicyRules(item.Rules),
+			Name:              item.Name,
+			Namespace:         item.Namespace,
+			Rules:             convertRBACPolicyRules(item.Rules),
+			Labels:            copyRBACMetadata(item.Labels),
+			Annotations:       copyRBACMetadata(item.Annotations),
+			MetadataCollected: true,
 		})
 	}
 
@@ -57,8 +71,11 @@ func CollectClusterRoles(client *Client, inv *Inventory) error {
 	inv.ClusterRoles = make([]ClusterRole, 0, len(roles.Items))
 	for _, item := range roles.Items {
 		inv.ClusterRoles = append(inv.ClusterRoles, ClusterRole{
-			Name:  item.Name,
-			Rules: convertRBACPolicyRules(item.Rules),
+			Name:              item.Name,
+			Rules:             convertRBACPolicyRules(item.Rules),
+			Labels:            copyRBACMetadata(item.Labels),
+			Annotations:       copyRBACMetadata(item.Annotations),
+			MetadataCollected: true,
 		})
 	}
 
@@ -85,10 +102,13 @@ func CollectRoleBindings(client *Client, inv *Inventory) error {
 	inv.RoleBindings = make([]RoleBinding, 0, len(bindings.Items))
 	for _, item := range bindings.Items {
 		inv.RoleBindings = append(inv.RoleBindings, RoleBinding{
-			Name:      item.Name,
-			Namespace: item.Namespace,
-			RoleRef:   convertRBACRoleRef(item.RoleRef),
-			Subjects:  convertRBACSubjects(item.Subjects),
+			Name:              item.Name,
+			Namespace:         item.Namespace,
+			RoleRef:           convertRBACRoleRef(item.RoleRef),
+			Subjects:          convertRBACSubjects(item.Subjects),
+			Labels:            copyRBACMetadata(item.Labels),
+			Annotations:       copyRBACMetadata(item.Annotations),
+			MetadataCollected: true,
 		})
 	}
 
@@ -115,9 +135,12 @@ func CollectClusterRoleBindings(client *Client, inv *Inventory) error {
 	inv.ClusterRoleBindings = make([]ClusterRoleBinding, 0, len(bindings.Items))
 	for _, item := range bindings.Items {
 		inv.ClusterRoleBindings = append(inv.ClusterRoleBindings, ClusterRoleBinding{
-			Name:     item.Name,
-			RoleRef:  convertRBACRoleRef(item.RoleRef),
-			Subjects: convertRBACSubjects(item.Subjects),
+			Name:              item.Name,
+			RoleRef:           convertRBACRoleRef(item.RoleRef),
+			Subjects:          convertRBACSubjects(item.Subjects),
+			Labels:            copyRBACMetadata(item.Labels),
+			Annotations:       copyRBACMetadata(item.Annotations),
+			MetadataCollected: true,
 		})
 	}
 

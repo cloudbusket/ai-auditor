@@ -299,15 +299,7 @@ func RenderKubernetesHTML(report checks.Report, inv *k8sinventory.Inventory) ([]
 	data := kubernetesReportData{
 		Report:    report,
 		Inventory: inv,
-		Resources: []string{
-			"nodes",
-			"namespaces",
-			"pods",
-			"deployments",
-			"services",
-			"persistent_volumes",
-			"storage_classes",
-		},
+		Resources: k8sinventory.ExpectedCollectionResources(),
 	}
 
 	var output bytes.Buffer

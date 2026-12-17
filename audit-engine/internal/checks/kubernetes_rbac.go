@@ -80,6 +80,8 @@ func checkKubernetesRBACSecurity(report *Report, k8s *k8sinventory.Inventory) {
 				binding.Namespace,
 				binding.RoleRef,
 				binding.Subjects,
+				kubernetesRBACObjectClassification(binding.Labels, binding.Annotations, binding.MetadataCollected),
+				kubernetesRBACRoleObjectClassification(k8s, binding.RoleRef, binding.Namespace),
 				rules,
 			) {
 				findings++
@@ -125,6 +127,8 @@ func checkKubernetesRBACSecurity(report *Report, k8s *k8sinventory.Inventory) {
 				"",
 				binding.RoleRef,
 				binding.Subjects,
+				kubernetesRBACObjectClassification(binding.Labels, binding.Annotations, binding.MetadataCollected),
+				kubernetesRBACRoleObjectClassification(k8s, binding.RoleRef, ""),
 				rules,
 			) {
 				findings++
@@ -285,12 +289,14 @@ func addKubernetesRBACWildcardFinding(
 	namespace string,
 	roleRef k8sinventory.RBACRoleRef,
 	subjects []k8sinventory.RBACSubject,
+	bindingMetadata map[string]any,
+	roleMetadata map[string]any,
 	rules []k8sinventory.RBACPolicyRule,
 ) bool {
 	matchingRules := make([]map[string]any, 0)
 
 	for index, rule := range rules {
-		dimensions := kubernetesRBACWildcardDimensions(rule)
+		dimensions := kubernetesRBACBroadWildcardDimensions(rule)
 		if len(dimensions) == 0 {
 			continue
 		}
@@ -335,43 +341,51 @@ func addKubernetesRBACWildcardFinding(
 			roleRef.Kind,
 			roleRef.Name,
 		),
-		Description:    "Wildcard RBAC permissions can grant principals broader access than intended. Wildcards in verbs, API groups, resources, or non-resource URLs may expose sensitive cluster operations.",
-		Recommendation: "Replace wildcard permissions with the minimum required verbs, API groups, resources, and non-resource URLs. Review every affected subject and binding.",
+		Description:    "Unrestricted wildcards in verbs, API groups, or resources can grant principals broader access than intended. Scoped non-resource URL patterns are recorded separately and are not treated as unrestricted wildcards.",
+		Recommendation: "Replace unrestricted wildcards in verbs, API groups, or resources with the minimum required permissions. Review every affected subject and binding; assess non-resource URL patterns according to their actual paths.",
 		Evidence: map[string]any{
-			"binding_kind":   bindingKind,
-			"binding_name":   bindingName,
-			"binding_scope":  scope,
-			"namespace":      namespace,
-			"role_kind":      roleRef.Kind,
-			"role_name":      roleRef.Name,
-			"subjects":       subjectEvidence,
-			"matching_rules": matchingRules,
+			"binding_kind":     bindingKind,
+			"binding_name":     bindingName,
+			"binding_scope":    scope,
+			"namespace":        namespace,
+			"role_kind":        roleRef.Kind,
+			"role_name":        roleRef.Name,
+			"subjects":         subjectEvidence,
+			"binding_metadata": bindingMetadata,
+			"role_metadata":    roleMetadata,
+			"matching_rules":   matchingRules,
 		},
 	})
 
 	return true
 }
 
-func kubernetesRBACWildcardDimensions(rule k8sinventory.RBACPolicyRule) map[string][]string {
+func kubernetesRBACBroadWildcardDimensions(rule k8sinventory.RBACPolicyRule) map[string][]string {
 	dimensions := make(map[string][]string)
-
-	add := func(name string, values []string, urlPatterns bool) {
+	addExactWildcards := func(name string, values []string) {
 		for _, value := range values {
-			matched := value == "*"
-			if urlPatterns && strings.Contains(value, "*") {
-				matched = true
-			}
-			if matched {
+			if value == "*" {
 				dimensions[name] = append(dimensions[name], value)
 			}
 		}
 	}
 
-	add("verbs", rule.Verbs, false)
-	add("api_groups", rule.APIGroups, false)
-	add("resources", rule.Resources, false)
-	add("non_resource_urls", rule.NonResourceURLs, true)
+	addExactWildcards("verbs", rule.Verbs)
+	addExactWildcards("api_groups", rule.APIGroups)
+	addExactWildcards("resources", rule.Resources)
+	addExactWildcards("non_resource_urls", rule.NonResourceURLs)
+	return dimensions
+}
 
+// kubernetesRBACWildcardDimensions also identifies scoped URL path patterns.
+// Keep this broader view for checks that explicitly assess non-resource URL access.
+func kubernetesRBACWildcardDimensions(rule k8sinventory.RBACPolicyRule) map[string][]string {
+	dimensions := kubernetesRBACBroadWildcardDimensions(rule)
+	for _, value := range rule.NonResourceURLs {
+		if value != "*" && strings.Contains(value, "*") {
+			dimensions["non_resource_urls"] = append(dimensions["non_resource_urls"], value)
+		}
+	}
 	return dimensions
 }
 

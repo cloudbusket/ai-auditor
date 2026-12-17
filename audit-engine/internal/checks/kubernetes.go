@@ -135,20 +135,7 @@ func checkKubernetesCollection(report *Report, k8s *k8sinventory.Inventory) {
 		return
 	}
 
-	expectedResources := []string{
-		"nodes",
-		"namespaces",
-		"service_accounts",
-		"pods",
-		"deployments",
-		"services",
-		"persistent_volumes",
-		"storage_classes",
-		"roles",
-		"cluster_roles",
-		"role_bindings",
-		"cluster_role_bindings",
-	}
+	expectedResources := k8sinventory.ExpectedCollectionResources()
 
 	failed := make(map[string]string)
 	notAttempted := make([]string, 0)

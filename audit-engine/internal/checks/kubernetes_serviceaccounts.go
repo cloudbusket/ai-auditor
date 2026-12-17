@@ -53,7 +53,7 @@ func checkKubernetesServiceAccountSecurity(report *Report, k8s *k8sinventory.Inv
 		return assessments[key]
 	}
 
-	processBinding := func(kind, name, namespace string, roleRef k8sinventory.RBACRoleRef, subjects []k8sinventory.RBACSubject) {
+	processBinding := func(kind, name, namespace string, roleRef k8sinventory.RBACRoleRef, subjects []k8sinventory.RBACSubject, bindingLabels, bindingAnnotations map[string]string, bindingMetadataCollected bool) {
 		serviceAccounts := make([]k8sinventory.RBACSubject, 0)
 		seenServiceAccounts := make(map[string]bool)
 		appendServiceAccount := func(subject k8sinventory.RBACSubject) {
@@ -97,22 +97,23 @@ func checkKubernetesServiceAccountSecurity(report *Report, k8s *k8sinventory.Inv
 		}
 
 		rules, resolved := resolveKubernetesRoleBindingRules(k8s, roleRef, namespace)
-		clusterAdmin := roleRef.Kind == "ClusterRole" && roleRef.Name == "cluster-admin"
 		if kind == "ClusterRoleBinding" && roleRef.Kind != "ClusterRole" {
 			resolved = false
 		}
-		if !resolved && !clusterAdmin {
-			unresolved++
-			return
-		}
 		if !resolved {
 			unresolved++
+			return
 		}
 
 		scope := "cluster"
 		if namespace != "" {
 			scope = "namespace"
 		}
+
+		bindingMetadata := kubernetesRBACObjectClassification(
+			bindingLabels, bindingAnnotations, bindingMetadataCollected,
+		)
+		roleMetadata := kubernetesRBACRoleObjectClassification(k8s, roleRef, namespace)
 
 		for _, subject := range serviceAccounts {
 			key := kubernetesServiceAccountKey(subject.Namespace, subject.Name)
@@ -123,52 +124,59 @@ func checkKubernetesServiceAccountSecurity(report *Report, k8s *k8sinventory.Inv
 			}
 
 			assessment := getAssessment(subject.Namespace, subject.Name)
-			assessment.bindings = append(assessment.bindings, map[string]any{
-				"binding_kind": kind,
-				"binding_name": name,
-				"scope":        scope,
-				"namespace":    namespace,
-				"role_kind":    roleRef.Kind,
-				"role_name":    roleRef.Name,
-			})
-
-			if clusterAdmin {
-				assessment.reasons["cluster_admin"] = true
-				assessment.privileges = append(assessment.privileges, map[string]any{
-					"type":        "cluster_admin",
-					"description": "Binding grants the built-in cluster-admin ClusterRole.",
-				})
+			bindingEvidence := map[string]any{
+				"binding_kind":     kind,
+				"binding_name":     name,
+				"scope":            scope,
+				"namespace":        namespace,
+				"role_kind":        roleRef.Kind,
+				"role_name":        roleRef.Name,
+				"binding_metadata": bindingMetadata,
+				"role_metadata":    roleMetadata,
 			}
+			assessment.bindings = append(assessment.bindings, bindingEvidence)
 
 			for index, rule := range rules {
 				reasons := kubernetesServiceAccountPrivilegeReasons(rule)
 				if len(reasons) == 0 {
 					continue
 				}
+				if kind == "ClusterRoleBinding" && kubernetesServiceAccountRuleIsUnrestricted(rule) {
+					reasons = append(reasons, "cluster_wide_unrestricted_access")
+				}
 				for _, reason := range reasons {
 					assessment.reasons[reason] = true
 				}
-				assessment.privileges = append(assessment.privileges, map[string]any{
+				privilegeEvidence := map[string]any{
 					"type":           "rbac_rule",
 					"rule_index":     index,
 					"reasons":        reasons,
 					"verbs":          rule.Verbs,
 					"api_groups":     rule.APIGroups,
 					"resources":      rule.Resources,
-					"resource_names": rule.ResourceNames,
-				})
+					"resource_names": rule.ResourceNames, "non_resource_urls": rule.NonResourceURLs,
+					"binding_kind":     kind,
+					"binding_name":     name,
+					"scope":            scope,
+					"namespace":        namespace,
+					"role_kind":        roleRef.Kind,
+					"role_name":        roleRef.Name,
+					"binding_metadata": bindingMetadata,
+					"role_metadata":    roleMetadata,
+				}
+				assessment.privileges = append(assessment.privileges, privilegeEvidence)
 			}
 		}
 	}
 
 	if kubernetesResourceCollected(k8s, "role_bindings") {
 		for _, binding := range k8s.RoleBindings {
-			processBinding("RoleBinding", binding.Name, binding.Namespace, binding.RoleRef, binding.Subjects)
+			processBinding("RoleBinding", binding.Name, binding.Namespace, binding.RoleRef, binding.Subjects, binding.Labels, binding.Annotations, binding.MetadataCollected)
 		}
 	}
 	if kubernetesResourceCollected(k8s, "cluster_role_bindings") {
 		for _, binding := range k8s.ClusterRoleBindings {
-			processBinding("ClusterRoleBinding", binding.Name, "", binding.RoleRef, binding.Subjects)
+			processBinding("ClusterRoleBinding", binding.Name, "", binding.RoleRef, binding.Subjects, binding.Labels, binding.Annotations, binding.MetadataCollected)
 		}
 	}
 
@@ -249,7 +257,7 @@ func checkKubernetesServiceAccountSecurity(report *Report, k8s *k8sinventory.Inv
 
 		status := StatusWarning
 		severity := "high"
-		if assessment.reasons["cluster_admin"] {
+		if assessment.reasons["cluster_wide_unrestricted_access"] {
 			status = StatusCritical
 			severity = "critical"
 		}
@@ -351,6 +359,22 @@ func kubernetesServiceAccountKey(namespace, name string) string {
 	return namespace + "/" + name
 }
 
+func kubernetesServiceAccountRuleIsUnrestricted(rule k8sinventory.RBACPolicyRule) bool {
+	containsWildcard := func(values []string) bool {
+		for _, value := range values {
+			if value == "*" {
+				return true
+			}
+		}
+		return false
+	}
+
+	return len(rule.ResourceNames) == 0 &&
+		containsWildcard(rule.Verbs) &&
+		containsWildcard(rule.APIGroups) &&
+		containsWildcard(rule.Resources)
+}
+
 func kubernetesServiceAccountPrivilegeReasons(rule k8sinventory.RBACPolicyRule) []string {
 	contains := func(values []string, target string) bool {
 		for _, value := range values {
@@ -365,7 +389,7 @@ func kubernetesServiceAccountPrivilegeReasons(rule k8sinventory.RBACPolicyRule) 
 	resource := func(target string) bool { return contains(rule.Resources, target) }
 
 	reasons := make([]string, 0, 5)
-	if len(kubernetesRBACWildcardDimensions(rule)) > 0 {
+	if len(kubernetesRBACBroadWildcardDimensions(rule)) > 0 {
 		reasons = append(reasons, "wildcard_permissions")
 	}
 	if len(kubernetesRBACDangerousVerbsForRule(rule)) > 0 {

@@ -59,20 +59,7 @@ func Collect() (*Inventory, error) {
 }
 
 func initializeKubernetesCollectionStatus(inv *k8sinventory.Inventory) {
-	resources := []string{
-		"nodes",
-		"namespaces",
-		"service_accounts",
-		"pods",
-		"deployments",
-		"services",
-		"persistent_volumes",
-		"storage_classes",
-		"roles",
-		"cluster_roles",
-		"role_bindings",
-		"cluster_role_bindings",
-	}
+	resources := k8sinventory.ExpectedCollectionResources()
 
 	inv.CollectionStatus = make(map[string]k8sinventory.CollectionResult, len(resources))
 

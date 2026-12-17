@@ -38,16 +38,26 @@ func TestInitializeKubernetesCollectionStatus(t *testing.T) {
 		"role_bindings",
 		"cluster_role_bindings",
 	}
+	resources := k8sinventory.ExpectedCollectionResources()
 
-	if len(inv.CollectionStatus) != len(expectedResources) {
+	if len(resources) != len(expectedResources) {
+		t.Fatalf("expected %d canonical resources, got %d", len(expectedResources), len(resources))
+	}
+	for i, expected := range expectedResources {
+		if resources[i] != expected {
+			t.Fatalf("canonical resource at index %d: expected %q, got %q", i, expected, resources[i])
+		}
+	}
+
+	if len(inv.CollectionStatus) != len(resources) {
 		t.Fatalf(
 			"expected %d collection statuses, got %d",
-			len(expectedResources),
+			len(resources),
 			len(inv.CollectionStatus),
 		)
 	}
 
-	for _, resource := range expectedResources {
+	for _, resource := range resources {
 		result, ok := inv.CollectionStatus[resource]
 		if !ok {
 			t.Errorf("missing collection status for %q", resource)

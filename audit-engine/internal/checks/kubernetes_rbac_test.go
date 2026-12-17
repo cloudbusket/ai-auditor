@@ -12,8 +12,11 @@ func TestCheckKubernetesRBACWildcardPermissions(t *testing.T) {
 		CollectionStatus: kubernetesCollectionStatus(),
 		Roles: []k8sinventory.Role{
 			{
-				Name:      "wildcard-role",
-				Namespace: "production",
+				Name:              "wildcard-role",
+				Namespace:         "production",
+				Labels:            map[string]string{kubernetesRBACBootstrapLabel: kubernetesRBACBootstrapValue},
+				Annotations:       map[string]string{kubernetesRBACAutoupdateAnnotation: "true"},
+				MetadataCollected: true,
 				Rules: []k8sinventory.RBACPolicyRule{
 					{Verbs: []string{"*"}, APIGroups: []string{"apps"}, Resources: []string{"deployments"}},
 				},
@@ -48,10 +51,13 @@ func TestCheckKubernetesRBACWildcardPermissions(t *testing.T) {
 		},
 		RoleBindings: []k8sinventory.RoleBinding{
 			{
-				Name:      "role-binding",
-				Namespace: "production",
-				RoleRef:   k8sinventory.RBACRoleRef{Kind: "Role", Name: "wildcard-role"},
-				Subjects:  []k8sinventory.RBACSubject{{Kind: "User", Name: "alice"}},
+				Name:              "role-binding",
+				Namespace:         "production",
+				RoleRef:           k8sinventory.RBACRoleRef{Kind: "Role", Name: "wildcard-role"},
+				Subjects:          []k8sinventory.RBACSubject{{Kind: "User", Name: "alice"}},
+				Labels:            map[string]string{kubernetesRBACBootstrapLabel: kubernetesRBACBootstrapValue},
+				Annotations:       map[string]string{kubernetesRBACAutoupdateAnnotation: "true"},
+				MetadataCollected: true,
 			},
 			{
 				Name:      "cluster-role-binding",
@@ -84,14 +90,14 @@ func TestCheckKubernetesRBACWildcardPermissions(t *testing.T) {
 		}
 	}
 
-	if len(findings) != 4 {
-		t.Fatalf("expected 4 wildcard binding findings, got %d", len(findings))
+	if len(findings) != 3 {
+		t.Fatalf("expected 3 wildcard binding findings, got %d", len(findings))
 	}
 
 	expectedAssets := map[string]bool{
-		"production/role-binding":           false,
-		"production/cluster-role-binding":   false,
-		"cluster/cluster-wide-binding":      false,
+		"production/role-binding":         false,
+		"production/cluster-role-binding": false,
+
 		"cluster/resource-wildcard-binding": false,
 	}
 
@@ -108,6 +114,33 @@ func TestCheckKubernetesRBACWildcardPermissions(t *testing.T) {
 			t.Errorf("expected wildcard finding for %q", asset)
 		}
 	}
+
+	var roleBindingFinding *Finding
+	for i := range findings {
+		if findings[i].Asset == "production/role-binding" {
+			roleBindingFinding = &findings[i]
+			break
+		}
+	}
+	if roleBindingFinding == nil {
+		t.Fatal("expected production/role-binding wildcard finding")
+	}
+
+	assertClassification := func(key string) {
+		t.Helper()
+		metadata, ok := roleBindingFinding.Evidence[key].(map[string]any)
+		if !ok {
+			t.Fatalf("expected %s metadata evidence, got %T", key, roleBindingFinding.Evidence[key])
+		}
+		if got := metadata["classification"]; got != "bootstrap_managed" {
+			t.Errorf("expected %s classification bootstrap_managed, got %v", key, got)
+		}
+		if got := metadata["autoupdate_enabled"]; got != true {
+			t.Errorf("expected %s autoupdate_enabled=true, got %v", key, got)
+		}
+	}
+	assertClassification("binding_metadata")
+	assertClassification("role_metadata")
 
 	if len(report.Coverage) != 1 || report.Coverage[0].Category != "rbac_security" {
 		t.Fatalf("expected one RBAC security coverage record, got %+v", report.Coverage)
@@ -543,5 +576,54 @@ func TestCheckKubernetesRBACDangerousVerbsWithPartialCollection(t *testing.T) {
 	}
 	if len(report.Coverage) != 1 || report.Coverage[0].Status != CoveragePartial {
 		t.Errorf("expected partial RBAC coverage, got %+v", report.Coverage)
+	}
+}
+
+func TestKubernetesRBACBroadWildcardDimensions(t *testing.T) {
+	tests := []struct {
+		name string
+		rule k8sinventory.RBACPolicyRule
+		want map[string][]string
+	}{
+		{
+			name: "scoped discovery URL patterns are not unrestricted wildcards",
+			rule: k8sinventory.RBACPolicyRule{
+				Verbs:           []string{"get"},
+				NonResourceURLs: []string{"/api/*", "/apis/*"},
+			},
+			want: map[string][]string{},
+		},
+		{
+			name: "exact non-resource URL wildcard remains detectable",
+			rule: k8sinventory.RBACPolicyRule{
+				Verbs:           []string{"get"},
+				NonResourceURLs: []string{"*"},
+			},
+			want: map[string][]string{"non_resource_urls": {"*"}},
+		},
+		{
+			name: "resource wildcard remains detectable",
+			rule: k8sinventory.RBACPolicyRule{
+				Verbs:     []string{"get"},
+				APIGroups: []string{"apps"},
+				Resources: []string{"*"},
+			},
+			want: map[string][]string{"resources": {"*"}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := kubernetesRBACBroadWildcardDimensions(tt.rule)
+			if len(got) != len(tt.want) {
+				t.Fatalf("expected dimensions %#v, got %#v", tt.want, got)
+			}
+			for dimension, expected := range tt.want {
+				actual, ok := got[dimension]
+				if !ok || strings.Join(actual, ",") != strings.Join(expected, ",") {
+					t.Errorf("dimension %q: expected %v, got %v", dimension, expected, actual)
+				}
+			}
+		})
 	}
 }

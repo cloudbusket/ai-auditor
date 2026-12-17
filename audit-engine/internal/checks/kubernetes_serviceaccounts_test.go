@@ -114,12 +114,23 @@ func TestCheckKubernetesServiceAccountClusterAdminWithTokenAutomountDisabled(t *
 			},
 		},
 		ClusterRoles: []k8sinventory.ClusterRole{
-			{Name: "cluster-admin"},
+			{
+				Name:              "cluster-admin",
+				Labels:            map[string]string{kubernetesRBACBootstrapLabel: kubernetesRBACBootstrapValue},
+				Annotations:       map[string]string{kubernetesRBACAutoupdateAnnotation: "true"},
+				MetadataCollected: true,
+				Rules: []k8sinventory.RBACPolicyRule{
+					{Verbs: []string{"*"}, APIGroups: []string{"*"}, Resources: []string{"*"}},
+				},
+			},
 		},
 		ClusterRoleBindings: []k8sinventory.ClusterRoleBinding{
 			{
-				Name:    "controller-admin",
-				RoleRef: k8sinventory.RBACRoleRef{Kind: "ClusterRole", Name: "cluster-admin"},
+				Name:              "controller-admin",
+				Labels:            map[string]string{kubernetesRBACBootstrapLabel: kubernetesRBACBootstrapValue},
+				Annotations:       map[string]string{kubernetesRBACAutoupdateAnnotation: "true"},
+				MetadataCollected: true,
+				RoleRef:           k8sinventory.RBACRoleRef{Kind: "ClusterRole", Name: "cluster-admin"},
 				Subjects: []k8sinventory.RBACSubject{
 					{Kind: "ServiceAccount", Name: "controller", Namespace: "production"},
 				},
@@ -142,9 +153,42 @@ func TestCheckKubernetesServiceAccountClusterAdminWithTokenAutomountDisabled(t *
 	}
 
 	reasons, ok := finding.Evidence["privilege_reasons"].(map[string]bool)
-	if !ok || !reasons["cluster_admin"] {
-		t.Errorf("expected cluster_admin privilege reason, got %#v", finding.Evidence["privilege_reasons"])
+	if !ok || !reasons["cluster_wide_unrestricted_access"] {
+		t.Errorf("expected cluster_wide_unrestricted_access privilege reason, got %#v", finding.Evidence["privilege_reasons"])
 	}
+
+	privileges, ok := finding.Evidence["privileges"].([]map[string]any)
+	if !ok || len(privileges) != 1 {
+		t.Fatalf("expected one privilege rule in evidence, got %#v", finding.Evidence["privileges"])
+	}
+	if privileges[0]["binding_kind"] != "ClusterRoleBinding" ||
+		privileges[0]["binding_name"] != "controller-admin" ||
+		privileges[0]["scope"] != "cluster" ||
+		privileges[0]["role_kind"] != "ClusterRole" ||
+		privileges[0]["role_name"] != "cluster-admin" {
+		t.Errorf("expected privilege evidence to identify its granting binding and role, got %#v", privileges[0])
+	}
+
+	assertMetadata := func(evidence map[string]any, key string) {
+		t.Helper()
+		metadata, ok := evidence[key].(map[string]any)
+		if !ok {
+			t.Fatalf("expected %s metadata map, got %#v", key, evidence[key])
+		}
+		if metadata["classification"] != "bootstrap_managed" ||
+			metadata["autoupdate_enabled"] != true {
+			t.Errorf("expected %s to be bootstrap-managed with autoupdate enabled, got %#v", key, metadata)
+		}
+	}
+	assertMetadata(privileges[0], "binding_metadata")
+	assertMetadata(privileges[0], "role_metadata")
+
+	bindings, ok := finding.Evidence["bindings"].([]map[string]any)
+	if !ok || len(bindings) != 1 {
+		t.Fatalf("expected one binding evidence record, got %#v", finding.Evidence["bindings"])
+	}
+	assertMetadata(bindings[0], "binding_metadata")
+	assertMetadata(bindings[0], "role_metadata")
 	if finding.Evidence["token_exposure"] != "disabled_on_observed_workloads" {
 		t.Errorf("expected disabled token automount evidence, got %#v", finding.Evidence["token_exposure"])
 	}
@@ -154,6 +198,123 @@ func TestCheckKubernetesServiceAccountClusterAdminWithTokenAutomountDisabled(t *
 
 	if len(report.Coverage) != 1 || report.Coverage[0].Status != CoverageCompleted {
 		t.Errorf("expected completed ServiceAccount coverage, got %+v", report.Coverage)
+	}
+}
+
+func TestCheckKubernetesServiceAccountEmptyClusterAdminRoleIsNotElevated(t *testing.T) {
+	k8s := &k8sinventory.Inventory{
+		CollectionStatus: kubernetesCollectionStatus(),
+		ServiceAccounts: []k8sinventory.ServiceAccount{
+			{Name: "controller", Namespace: "production"},
+		},
+		ClusterRoles: []k8sinventory.ClusterRole{{Name: "cluster-admin"}},
+		ClusterRoleBindings: []k8sinventory.ClusterRoleBinding{
+			{
+				Name:    "controller-admin",
+				RoleRef: k8sinventory.RBACRoleRef{Kind: "ClusterRole", Name: "cluster-admin"},
+				Subjects: []k8sinventory.RBACSubject{
+					{Kind: "ServiceAccount", Name: "controller", Namespace: "production"},
+				},
+			},
+		},
+	}
+
+	report := NewReport()
+	checkKubernetesServiceAccountSecurity(&report, k8s)
+
+	finding := findKubernetesFinding(t, report, "K8S019")
+	if finding.Status != StatusPass {
+		t.Fatalf("empty cluster-admin role must not create a privilege finding; got %q", finding.Status)
+	}
+	if len(report.Coverage) != 1 || report.Coverage[0].Status != CoverageCompleted {
+		t.Errorf("expected completed ServiceAccount coverage, got %+v", report.Coverage)
+	}
+}
+
+func TestCheckKubernetesServiceAccountCustomClusterWideUnrestrictedGrant(t *testing.T) {
+	k8s := &k8sinventory.Inventory{
+		CollectionStatus: kubernetesCollectionStatus(),
+		ServiceAccounts: []k8sinventory.ServiceAccount{
+			{Name: "operator", Namespace: "production"},
+		},
+		ClusterRoles: []k8sinventory.ClusterRole{
+			{
+				Name: "custom-unrestricted",
+				Rules: []k8sinventory.RBACPolicyRule{
+					{Verbs: []string{"*"}, APIGroups: []string{"*"}, Resources: []string{"*"}},
+				},
+			},
+		},
+		ClusterRoleBindings: []k8sinventory.ClusterRoleBinding{
+			{
+				Name:    "operator-unrestricted",
+				RoleRef: k8sinventory.RBACRoleRef{Kind: "ClusterRole", Name: "custom-unrestricted"},
+				Subjects: []k8sinventory.RBACSubject{
+					{Kind: "ServiceAccount", Name: "operator", Namespace: "production"},
+				},
+			},
+		},
+	}
+
+	report := NewReport()
+	checkKubernetesServiceAccountSecurity(&report, k8s)
+
+	finding := findKubernetesFinding(t, report, "K8S019")
+	if finding.Status != StatusCritical || finding.Severity != "critical" {
+		t.Fatalf("expected critical for verified cluster-wide unrestricted grant; got %q/%q", finding.Status, finding.Severity)
+	}
+	reasons, ok := finding.Evidence["privilege_reasons"].(map[string]bool)
+	if !ok || !reasons["cluster_wide_unrestricted_access"] {
+		t.Errorf("expected cluster-wide unrestricted reason, got %#v", finding.Evidence["privilege_reasons"])
+	}
+}
+
+func TestCheckKubernetesServiceAccountNamespacedWildcardGrantIsNotCritical(t *testing.T) {
+	k8s := &k8sinventory.Inventory{
+		CollectionStatus: kubernetesCollectionStatus(),
+		ServiceAccounts: []k8sinventory.ServiceAccount{
+			{Name: "operator", Namespace: "production"},
+		},
+		Roles: []k8sinventory.Role{
+			{
+				Name: "namespace-unrestricted", Namespace: "production",
+				Rules: []k8sinventory.RBACPolicyRule{
+					{Verbs: []string{"*"}, APIGroups: []string{"*"}, Resources: []string{"*"}},
+				},
+			},
+		},
+		RoleBindings: []k8sinventory.RoleBinding{
+			{
+				Name: "operator-unrestricted", Namespace: "production",
+				RoleRef: k8sinventory.RBACRoleRef{Kind: "Role", Name: "namespace-unrestricted"},
+				Subjects: []k8sinventory.RBACSubject{
+					{Kind: "ServiceAccount", Name: "operator"},
+				},
+			},
+		},
+	}
+
+	report := NewReport()
+	checkKubernetesServiceAccountSecurity(&report, k8s)
+
+	finding := findKubernetesFinding(t, report, "K8S019")
+	if finding.Status != StatusWarning || finding.Severity != "high" {
+		t.Fatalf("expected warning/high for namespace-scoped wildcard grant; got %q/%q", finding.Status, finding.Severity)
+	}
+	reasons, ok := finding.Evidence["privilege_reasons"].(map[string]bool)
+	if !ok || !reasons["wildcard_permissions"] || reasons["cluster_wide_unrestricted_access"] {
+		t.Errorf("expected namespace wildcard without cluster-wide unrestricted reason, got %#v", finding.Evidence["privilege_reasons"])
+	}
+	privileges, ok := finding.Evidence["privileges"].([]map[string]any)
+	if !ok || len(privileges) != 1 {
+		t.Fatalf("expected one privilege rule in evidence, got %#v", finding.Evidence["privileges"])
+	}
+	if privileges[0]["binding_kind"] != "RoleBinding" ||
+		privileges[0]["binding_name"] != "operator-unrestricted" ||
+		privileges[0]["scope"] != "namespace" ||
+		privileges[0]["namespace"] != "production" ||
+		privileges[0]["role_name"] != "namespace-unrestricted" {
+		t.Errorf("expected namespace binding provenance, got %#v", privileges[0])
 	}
 }
 

@@ -13,6 +13,25 @@ const (
 	CollectionNotAttempted = "not_attempted"
 )
 
+// ExpectedCollectionResources returns the Kubernetes resources whose
+// collection status is tracked by the inventory and audit report.
+func ExpectedCollectionResources() []string {
+	return []string{
+		"nodes",
+		"namespaces",
+		"service_accounts",
+		"pods",
+		"deployments",
+		"services",
+		"persistent_volumes",
+		"storage_classes",
+		"roles",
+		"cluster_roles",
+		"role_bindings",
+		"cluster_role_bindings",
+	}
+}
+
 type Inventory struct {
 	Configured      bool      `json:"configured"`
 	Connected       bool      `json:"connected"`
@@ -223,15 +242,21 @@ type RBACPolicyRule struct {
 
 // Role represents a namespaced Kubernetes RBAC Role.
 type Role struct {
-	Name      string           `json:"name"`
-	Namespace string           `json:"namespace"`
-	Rules     []RBACPolicyRule `json:"rules,omitempty"`
+	Name              string            `json:"name"`
+	Namespace         string            `json:"namespace"`
+	Rules             []RBACPolicyRule  `json:"rules,omitempty"`
+	Labels            map[string]string `json:"labels,omitempty"`
+	Annotations       map[string]string `json:"annotations,omitempty"`
+	MetadataCollected bool              `json:"metadata_collected,omitempty"`
 }
 
 // ClusterRole represents a cluster-scoped Kubernetes RBAC ClusterRole.
 type ClusterRole struct {
-	Name  string           `json:"name"`
-	Rules []RBACPolicyRule `json:"rules,omitempty"`
+	Name              string            `json:"name"`
+	Rules             []RBACPolicyRule  `json:"rules,omitempty"`
+	Labels            map[string]string `json:"labels,omitempty"`
+	Annotations       map[string]string `json:"annotations,omitempty"`
+	MetadataCollected bool              `json:"metadata_collected,omitempty"`
 }
 
 // RBACSubject identifies a user, group, or ServiceAccount granted permissions.
@@ -251,15 +276,21 @@ type RBACRoleRef struct {
 
 // RoleBinding represents a namespaced binding to a Role or ClusterRole.
 type RoleBinding struct {
-	Name      string        `json:"name"`
-	Namespace string        `json:"namespace"`
-	RoleRef   RBACRoleRef   `json:"role_ref"`
-	Subjects  []RBACSubject `json:"subjects,omitempty"`
+	Name              string            `json:"name"`
+	Namespace         string            `json:"namespace"`
+	RoleRef           RBACRoleRef       `json:"role_ref"`
+	Subjects          []RBACSubject     `json:"subjects,omitempty"`
+	Labels            map[string]string `json:"labels,omitempty"`
+	Annotations       map[string]string `json:"annotations,omitempty"`
+	MetadataCollected bool              `json:"metadata_collected,omitempty"`
 }
 
 // ClusterRoleBinding represents a cluster-wide binding to a ClusterRole.
 type ClusterRoleBinding struct {
-	Name     string        `json:"name"`
-	RoleRef  RBACRoleRef   `json:"role_ref"`
-	Subjects []RBACSubject `json:"subjects,omitempty"`
+	Name              string            `json:"name"`
+	RoleRef           RBACRoleRef       `json:"role_ref"`
+	Subjects          []RBACSubject     `json:"subjects,omitempty"`
+	Labels            map[string]string `json:"labels,omitempty"`
+	Annotations       map[string]string `json:"annotations,omitempty"`
+	MetadataCollected bool              `json:"metadata_collected,omitempty"`
 }

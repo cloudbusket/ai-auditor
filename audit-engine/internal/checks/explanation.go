@@ -2,6 +2,7 @@ package checks
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -269,6 +270,9 @@ func generatedExplanation(f Finding) *FindingExplanation {
 			RemediationRationale: "Reviewing pod readiness, scheduling, deployment events, and resource availability helps restore the intended replica count and resilience.",
 		}
 
+	case f.ID == "K8S019":
+		return kubernetesServiceAccountExplanation(f)
+
 	case f.ID == "K8S007":
 		reasons := evidenceStrings(f.Evidence["exposure_reasons"])
 		serviceType := evidenceText(f, "type")
@@ -286,6 +290,315 @@ func generatedExplanation(f Finding) *FindingExplanation {
 	}
 
 	return nil
+}
+
+// kubernetesServiceAccountExplanation generates an explanation only when
+// rule-level evidence and its binding provenance support the reported reasons.
+func kubernetesServiceAccountExplanation(f Finding) *FindingExplanation {
+	stringMap := func(value any) (map[string]any, bool) {
+		switch v := value.(type) {
+		case map[string]any:
+			return v, true
+		default:
+			return nil, false
+		}
+	}
+
+	mapSlice := func(value any) []map[string]any {
+		switch v := value.(type) {
+		case []map[string]any:
+			return v
+		case []any:
+			result := make([]map[string]any, 0, len(v))
+			for _, entry := range v {
+				m, ok := stringMap(entry)
+				if ok {
+					result = append(result, m)
+				}
+			}
+			return result
+		default:
+			return nil
+		}
+	}
+
+	stringValues := func(value any) ([]string, bool) {
+		switch v := value.(type) {
+		case []string:
+			return v, true
+		case []any:
+			result := make([]string, 0, len(v))
+			for _, entry := range v {
+				item, ok := entry.(string)
+				if !ok {
+					return nil, false
+				}
+				result = append(result, item)
+			}
+			return result, true
+		default:
+			return nil, false
+		}
+	}
+
+	reasonFlags := make(map[string]bool)
+	switch values := f.Evidence["privilege_reasons"].(type) {
+	case map[string]bool:
+		for reason, enabled := range values {
+			reasonFlags[reason] = enabled
+		}
+	case map[string]any:
+		for reason, value := range values {
+			if enabled, ok := value.(bool); ok {
+				reasonFlags[reason] = enabled
+			} else {
+				return nil
+			}
+		}
+	default:
+		return nil
+	}
+	if len(reasonFlags) == 0 {
+		return nil
+	}
+
+	rawBindings := mapSlice(f.Evidence["bindings"])
+	rawPrivileges := mapSlice(f.Evidence["privileges"])
+	if len(rawBindings) == 0 || len(rawPrivileges) == 0 {
+		return nil
+	}
+
+	bindingMatches := func(privilege map[string]any) bool {
+		for _, binding := range rawBindings {
+			if binding["binding_kind"] == privilege["binding_kind"] &&
+				binding["binding_name"] == privilege["binding_name"] &&
+				binding["role_kind"] == privilege["role_kind"] &&
+				binding["role_name"] == privilege["role_name"] &&
+				binding["scope"] == privilege["scope"] &&
+				binding["namespace"] == privilege["namespace"] {
+				return true
+			}
+		}
+		return false
+	}
+
+	containsWildcard := func(value any) bool {
+		values, ok := stringValues(value)
+		if !ok {
+			return false
+		}
+		for _, item := range values {
+			if item == "*" {
+				return true
+			}
+		}
+		return false
+	}
+
+	invalidResourceNames := func(value any) bool {
+		values, ok := stringValues(value)
+		return !ok || len(values) != 0
+	}
+
+	type grant struct {
+		bindingKind string
+		bindingName string
+		roleKind    string
+		roleName    string
+		scope       string
+		namespace   string
+		reasons     map[string]bool
+	}
+
+	grants := make([]grant, 0, len(rawPrivileges))
+	observedReasons := make(map[string]bool)
+
+	for _, item := range rawPrivileges {
+		if item["type"] != "rbac_rule" || !bindingMatches(item) {
+			continue
+		}
+
+		bindingKind, _ := item["binding_kind"].(string)
+		bindingName, _ := item["binding_name"].(string)
+		roleKind, _ := item["role_kind"].(string)
+		roleName, _ := item["role_name"].(string)
+		scope, _ := item["scope"].(string)
+		namespace, _ := item["namespace"].(string)
+
+		if bindingKind == "" || bindingName == "" ||
+			roleKind == "" || roleName == "" ||
+			(scope != "cluster" && scope != "namespace") {
+			continue
+		}
+		if scope == "namespace" && namespace == "" {
+			continue
+		}
+
+		reasons := make(map[string]bool)
+		for _, reason := range evidenceStrings(item["reasons"]) {
+			switch reason {
+			case "wildcard_permissions",
+				"dangerous_rbac_verbs",
+				"read_secrets",
+				"create_workloads",
+				"interactive_pod_access",
+				"cluster_wide_unrestricted_access":
+				reasons[reason] = true
+			}
+		}
+		if len(reasons) == 0 {
+			continue
+		}
+
+		if reasons["cluster_wide_unrestricted_access"] {
+			// The critical classification requires a single unrestricted
+			// rule granted through a ClusterRoleBinding.
+			if bindingKind != "ClusterRoleBinding" ||
+				roleKind != "ClusterRole" ||
+				scope != "cluster" ||
+				!containsWildcard(item["verbs"]) ||
+				!containsWildcard(item["api_groups"]) ||
+				!containsWildcard(item["resources"]) ||
+				invalidResourceNames(item["resource_names"]) {
+				continue
+			}
+		}
+
+		for reason := range reasons {
+			observedReasons[reason] = true
+		}
+
+		grants = append(grants, grant{
+			bindingKind: bindingKind,
+			bindingName: bindingName,
+			roleKind:    roleKind,
+			roleName:    roleName,
+			scope:       scope,
+			namespace:   namespace,
+			reasons:     reasons,
+		})
+	}
+
+	if len(grants) == 0 {
+		return nil
+	}
+
+	// Every enabled aggregate reason must have matching, provenance-backed
+	// rule evidence. Do not turn partial evidence into a confident explanation.
+	for reason, enabled := range reasonFlags {
+		if enabled && !observedReasons[reason] {
+			return nil
+		}
+	}
+
+	reasonLabels := map[string]string{
+		"cluster_wide_unrestricted_access": "unrestricted cluster-wide permissions",
+		"wildcard_permissions":             "wildcard permissions",
+		"dangerous_rbac_verbs":             "sensitive RBAC management verbs",
+		"read_secrets":                     "permission to read Kubernetes Secrets",
+		"create_workloads":                 "permission to create workloads",
+		"interactive_pod_access":           "permission to interact with pods using exec or attach",
+	}
+
+	reasonSet := make(map[string]bool)
+	namespaceSet := make(map[string]bool)
+	provenanceSet := make(map[string]bool)
+	clusterWide := false
+
+	for _, g := range grants {
+		for reason := range g.reasons {
+			reasonSet[reason] = true
+		}
+		if g.reasons["cluster_wide_unrestricted_access"] {
+			clusterWide = true
+		}
+		if g.scope == "namespace" {
+			namespaceSet[g.namespace] = true
+		}
+
+		scopeText := "cluster scope"
+		if g.scope == "namespace" {
+			scopeText = "namespace " + g.namespace
+		}
+		provenanceSet[g.bindingKind+" "+g.bindingName+" -> "+
+			g.roleKind+" "+g.roleName+" ("+scopeText+")"] = true
+	}
+
+	reasons := make([]string, 0, len(reasonSet))
+	for reason := range reasonSet {
+		reasons = append(reasons, reason)
+	}
+	sort.Strings(reasons)
+
+	labels := make([]string, 0, len(reasons))
+	for _, reason := range reasons {
+		labels = append(labels, reasonLabels[reason])
+	}
+
+	provenance := make([]string, 0, len(provenanceSet))
+	for item := range provenanceSet {
+		provenance = append(provenance, item)
+	}
+	sort.Strings(provenance)
+
+	scopeDescription := "the evidenced namespace scope"
+	if clusterWide {
+		scopeDescription = "cluster-wide scope"
+	} else if len(namespaceSet) == 1 {
+		for namespace := range namespaceSet {
+			scopeDescription = "namespace " + namespace
+		}
+	} else if len(namespaceSet) > 1 {
+		scopeDescription = "multiple namespace scopes"
+	}
+
+	why := "The ServiceAccount has sensitive or broad permissions through resolved Kubernetes RBAC rules. These grants increase what a workload using this identity is authorized to do."
+	if clusterWide {
+		why = "The ServiceAccount has an unrestricted cluster-wide RBAC grant. This authorizes broad operations across Kubernetes resources, rather than limiting access to one namespace."
+	}
+
+	technical := fmt.Sprintf(
+		"Collected rule-level evidence identifies %s. The affected grants are: %s. The privilege indicators are: %s.",
+		scopeDescription,
+		strings.Join(provenance, "; "),
+		strings.Join(labels, ", "),
+	)
+
+	impact := "The permissions may allow a workload using this ServiceAccount to access or modify resources within the evidenced scope. Actual use, exploitability, and business impact have not been established by this inventory."
+	if clusterWide {
+		impact = "A workload using this identity may be authorized to read or modify resources across the cluster. Depending on the APIs and resources affected, misuse could disrupt workloads, expose data, or alter cluster configuration. Actual use or compromise has not been established."
+	}
+	if reasonSet["read_secrets"] {
+		impact += " Secret-reading permissions may expose credentials or application data stored in Kubernetes Secrets."
+	}
+	if reasonSet["create_workloads"] {
+		impact += " Workload-creation permissions may allow new pods or controllers to be created within the granted scope."
+	}
+	if reasonSet["interactive_pod_access"] {
+		impact += " Pod exec or attach permissions may permit interactive access to running containers."
+	}
+	if reasonSet["dangerous_rbac_verbs"] {
+		impact += " Sensitive RBAC verbs may permit changes to role definitions or bindings, potentially expanding access."
+	}
+
+	remediation := "Review the named binding and referenced role, then remove only permissions the workload does not require. Replace broad wildcards with the specific API groups, resources, and verbs needed; use namespace-scoped grants when cluster-wide access is unnecessary."
+	if clusterWide {
+		remediation = "Review the ClusterRoleBinding and referenced ClusterRole. Replace the unrestricted grant with narrowly scoped verbs, API groups, and resources, and use namespace-scoped RoleBindings where possible. Validate dependent workloads before removing permissions."
+	}
+
+	tokenExposure, _ := f.Evidence["token_exposure"].(string)
+	if tokenExposure != "" && tokenExposure != "unknown" &&
+		tokenExposure != "no_observed_workloads" {
+		remediation += " Separately review token automount for observed workloads that do not need Kubernetes API access; changing automount does not revoke this ServiceAccount's RBAC permissions."
+	}
+
+	return &FindingExplanation{
+		WhyItMatters:         why,
+		TechnicalExplanation: technical,
+		BusinessImpact:       impact,
+		ImpactConfidence:     "potential",
+		RemediationRationale: remediation,
+	}
 }
 
 func applyExplanation(f *Finding) {

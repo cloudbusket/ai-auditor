@@ -12,8 +12,10 @@ func TestCollectRoles(t *testing.T) {
 	clientset := fake.NewSimpleClientset(
 		&rbacv1.Role{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "app-reader",
-				Namespace: "production",
+				Name:        "app-reader",
+				Namespace:   "production",
+				Labels:      map[string]string{"kubernetes.io/bootstrapping": "rbac-defaults"},
+				Annotations: map[string]string{"rbac.authorization.kubernetes.io/autoupdate": "true"},
 			},
 			Rules: []rbacv1.PolicyRule{
 				{
@@ -39,6 +41,9 @@ func TestCollectRoles(t *testing.T) {
 	if role.Name != "app-reader" || role.Namespace != "production" {
 		t.Fatalf("unexpected Role identity: %+v", role)
 	}
+	if !role.MetadataCollected || role.Labels["kubernetes.io/bootstrapping"] != "rbac-defaults" || role.Annotations["rbac.authorization.kubernetes.io/autoupdate"] != "true" {
+		t.Fatalf("Role metadata was not preserved: %+v", role)
+	}
 	if len(role.Rules) != 1 {
 		t.Fatalf("expected 1 policy rule, got %d", len(role.Rules))
 	}
@@ -61,7 +66,7 @@ func TestCollectRoles(t *testing.T) {
 func TestCollectClusterRoles(t *testing.T) {
 	clientset := fake.NewSimpleClientset(
 		&rbacv1.ClusterRole{
-			ObjectMeta: metav1.ObjectMeta{Name: "wildcard-reader"},
+			ObjectMeta: metav1.ObjectMeta{Name: "wildcard-reader", Labels: map[string]string{"kubernetes.io/bootstrapping": "rbac-defaults"}},
 			Rules: []rbacv1.PolicyRule{
 				{
 					Verbs:           []string{"*"},
@@ -86,6 +91,9 @@ func TestCollectClusterRoles(t *testing.T) {
 	if role.Name != "wildcard-reader" || len(role.Rules) != 1 {
 		t.Fatalf("unexpected ClusterRole: %+v", role)
 	}
+	if !role.MetadataCollected || role.Labels["kubernetes.io/bootstrapping"] != "rbac-defaults" {
+		t.Fatalf("ClusterRole metadata was not preserved: %+v", role)
+	}
 
 	rule := role.Rules[0]
 	if len(rule.Verbs) != 1 || rule.Verbs[0] != "*" {
@@ -108,8 +116,10 @@ func TestCollectRoleBindings(t *testing.T) {
 	clientset := fake.NewSimpleClientset(
 		&rbacv1.RoleBinding{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "app-reader-binding",
-				Namespace: "production",
+				Name:        "app-reader-binding",
+				Namespace:   "production",
+				Labels:      map[string]string{"kubernetes.io/bootstrapping": "rbac-defaults"},
+				Annotations: map[string]string{"rbac.authorization.kubernetes.io/autoupdate": "true"},
 			},
 			RoleRef: rbacv1.RoleRef{
 				APIGroup: rbacv1.GroupName,
@@ -155,6 +165,9 @@ func TestCollectRoleBindings(t *testing.T) {
 	if binding.Name != "app-reader-binding" || binding.Namespace != "production" {
 		t.Fatalf("unexpected RoleBinding identity: %+v", binding)
 	}
+	if !binding.MetadataCollected || binding.Labels["kubernetes.io/bootstrapping"] != "rbac-defaults" || binding.Annotations["rbac.authorization.kubernetes.io/autoupdate"] != "true" {
+		t.Fatalf("RoleBinding metadata was not preserved: %+v", binding)
+	}
 	if binding.RoleRef.Kind != "Role" || binding.RoleRef.Name != "app-reader" {
 		t.Errorf("unexpected RoleRef: %+v", binding.RoleRef)
 	}
@@ -179,7 +192,7 @@ func TestCollectRoleBindings(t *testing.T) {
 func TestCollectClusterRoleBindings(t *testing.T) {
 	clientset := fake.NewSimpleClientset(
 		&rbacv1.ClusterRoleBinding{
-			ObjectMeta: metav1.ObjectMeta{Name: "cluster-admin-binding"},
+			ObjectMeta: metav1.ObjectMeta{Name: "cluster-admin-binding", Labels: map[string]string{"kubernetes.io/bootstrapping": "rbac-defaults"}, Annotations: map[string]string{"rbac.authorization.kubernetes.io/autoupdate": "true"}},
 			RoleRef: rbacv1.RoleRef{
 				APIGroup: rbacv1.GroupName,
 				Kind:     "ClusterRole",
@@ -207,6 +220,9 @@ func TestCollectClusterRoleBindings(t *testing.T) {
 	binding := inv.ClusterRoleBindings[0]
 	if binding.Name != "cluster-admin-binding" {
 		t.Errorf("unexpected binding name: %s", binding.Name)
+	}
+	if !binding.MetadataCollected || binding.Labels["kubernetes.io/bootstrapping"] != "rbac-defaults" || binding.Annotations["rbac.authorization.kubernetes.io/autoupdate"] != "true" {
+		t.Fatalf("ClusterRoleBinding metadata was not preserved: %+v", binding)
 	}
 	if binding.RoleRef.Kind != "ClusterRole" || binding.RoleRef.Name != "cluster-admin" {
 		t.Errorf("unexpected RoleRef: %+v", binding.RoleRef)

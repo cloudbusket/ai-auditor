@@ -294,3 +294,62 @@ func TestRenderKubernetesHTMLTreatsMissingCollectionStatusAsUnknown(t *testing.T
 		t.Error("expected missing collection statuses to be displayed as unknown")
 	}
 }
+
+func TestRenderKubernetesHTMLDisplaysAllCollectionStatuses(t *testing.T) {
+	report := checks.NewReport()
+	inv := &k8sinventory.Inventory{
+		CollectionStatus: map[string]k8sinventory.CollectionResult{
+			"nodes":              {Status: k8sinventory.CollectionSuccess},
+			"namespaces":         {Status: k8sinventory.CollectionSuccess},
+			"service_accounts":   {Status: k8sinventory.CollectionFailed, Error: "simulated ServiceAccount API failure"},
+			"pods":               {Status: k8sinventory.CollectionSuccess},
+			"deployments":        {Status: k8sinventory.CollectionSuccess},
+			"services":           {Status: k8sinventory.CollectionSuccess},
+			"persistent_volumes": {Status: k8sinventory.CollectionSuccess},
+			"storage_classes":    {Status: k8sinventory.CollectionSuccess},
+			"roles":              {Status: k8sinventory.CollectionNotAttempted},
+			"cluster_roles":      {Status: k8sinventory.CollectionSuccess},
+			"role_bindings":      {Status: k8sinventory.CollectionSuccess},
+			// cluster_role_bindings intentionally has no status entry.
+		},
+	}
+
+	html, err := RenderKubernetesHTML(report, inv)
+	if err != nil {
+		t.Fatalf("RenderKubernetesHTML() error = %v", err)
+	}
+
+	output := string(html)
+	expectedResources := []string{
+		"nodes",
+		"namespaces",
+		"service_accounts",
+		"pods",
+		"deployments",
+		"services",
+		"persistent_volumes",
+		"storage_classes",
+		"roles",
+		"cluster_roles",
+		"role_bindings",
+		"cluster_role_bindings",
+	}
+
+	for _, resource := range expectedResources {
+		if !strings.Contains(output, resource) {
+			t.Errorf("HTML report missing collection resource %q", resource)
+		}
+	}
+
+	for _, expected := range []string{
+		"SUCCESS",
+		"FAILED",
+		"NOT ATTEMPTED",
+		"unknown",
+		"simulated ServiceAccount API failure",
+	} {
+		if !strings.Contains(output, expected) {
+			t.Errorf("HTML report missing collection status detail %q", expected)
+		}
+	}
+}
