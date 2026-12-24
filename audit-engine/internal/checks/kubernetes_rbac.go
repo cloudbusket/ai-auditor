@@ -190,6 +190,31 @@ func checkKubernetesRBACSecurity(report *Report, k8s *k8sinventory.Inventory) {
 	}
 }
 
+func resolveKubernetesRBACClusterAdminRole(
+	k8s *k8sinventory.Inventory,
+) ([]k8sinventory.RBACPolicyRule, map[string]any, bool) {
+	roleRef := k8sinventory.RBACRoleRef{
+		Kind: "ClusterRole",
+		Name: "cluster-admin",
+	}
+	if k8s == nil || !kubernetesResourceCollected(k8s, "cluster_roles") {
+		return nil, kubernetesRBACObjectClassification(nil, nil, false), false
+	}
+
+	for _, role := range k8s.ClusterRoles {
+		if role.Name == roleRef.Name {
+			metadata := kubernetesRBACObjectClassification(
+				role.Labels,
+				role.Annotations,
+				role.MetadataCollected,
+			)
+			return role.Rules, metadata, true
+		}
+	}
+
+	return nil, kubernetesRBACObjectClassification(nil, nil, false), false
+}
+
 func checkKubernetesRBACClusterAdminBindings(
 	report *Report,
 	k8s *k8sinventory.Inventory,
@@ -202,12 +227,17 @@ func checkKubernetesRBACClusterAdminBindings(
 				continue
 			}
 
+			rules, roleMetadata, roleResolved := resolveKubernetesRBACClusterAdminRole(k8s)
 			addKubernetesRBACClusterAdminFinding(
 				report,
 				"RoleBinding",
 				binding.Name,
 				binding.Namespace,
 				binding.Subjects,
+				kubernetesRBACObjectClassification(binding.Labels, binding.Annotations, binding.MetadataCollected),
+				roleMetadata,
+				roleResolved,
+				rules,
 			)
 		}
 	}
@@ -220,12 +250,17 @@ func checkKubernetesRBACClusterAdminBindings(
 				continue
 			}
 
+			rules, roleMetadata, roleResolved := resolveKubernetesRBACClusterAdminRole(k8s)
 			addKubernetesRBACClusterAdminFinding(
 				report,
 				"ClusterRoleBinding",
 				binding.Name,
 				"",
 				binding.Subjects,
+				kubernetesRBACObjectClassification(binding.Labels, binding.Annotations, binding.MetadataCollected),
+				roleMetadata,
+				roleResolved,
+				rules,
 			)
 		}
 	}
@@ -237,6 +272,10 @@ func addKubernetesRBACClusterAdminFinding(
 	bindingName string,
 	namespace string,
 	subjects []k8sinventory.RBACSubject,
+	bindingMetadata map[string]any,
+	roleMetadata map[string]any,
+	roleResolved bool,
+	rules []k8sinventory.RBACPolicyRule,
 ) {
 	scope := "cluster"
 	asset := "cluster/" + bindingName
@@ -255,29 +294,80 @@ func addKubernetesRBACClusterAdminFinding(
 		})
 	}
 
+	roleResolution := "unresolved"
+	roleRules := make([]map[string]any, 0, len(rules))
+	if roleResolved {
+		roleResolution = "resolved_with_rules"
+		if len(rules) == 0 {
+			roleResolution = "resolved_no_rules"
+		}
+	}
+	for index, rule := range rules {
+		roleRules = append(roleRules, map[string]any{
+			"rule_index":        index,
+			"verbs":             rule.Verbs,
+			"api_groups":        rule.APIGroups,
+			"resources":         rule.Resources,
+			"resource_names":    rule.ResourceNames,
+			"non_resource_urls": rule.NonResourceURLs,
+		})
+	}
+
+	contextAssessment := kubernetesRBACContextAssessment(
+		bindingMetadata,
+		roleMetadata,
+		bindingKind,
+		subjects,
+		roleResolved,
+		rules,
+	)
+
+	message := fmt.Sprintf(
+		"%s %s references the cluster-admin ClusterRole for %d subject(s) at %s scope; effective permissions are unverified.",
+		bindingKind, asset, len(subjects), scope,
+	)
+	description := "The binding references the cluster-admin ClusterRole, but the referenced role could not be resolved from the collected inventory. Its effective permissions are therefore unverified. A RoleBinding limits a ClusterRole grant to its namespace; a ClusterRoleBinding grants it across the cluster."
+
+	if roleResolved {
+		if len(rules) == 0 {
+			message = fmt.Sprintf(
+				"%s %s references a collected cluster-admin ClusterRole with no declared rules for %d subject(s) at %s scope.",
+				bindingKind, asset, len(subjects), scope,
+			)
+			description = "The referenced ClusterRole was collected but contains no declared policy rules. The binding remains present, but unrestricted effective permissions were not established by the collected role. A RoleBinding limits a ClusterRole grant to its namespace; a ClusterRoleBinding grants it across the cluster."
+		} else {
+			message = fmt.Sprintf(
+				"%s %s references a cluster-admin ClusterRole with %d collected rule(s) for %d subject(s) at %s scope.",
+				bindingKind, asset, len(rules), len(subjects), scope,
+			)
+			description = "The referenced ClusterRole was collected and its declared policy rules are included as evidence. Assess the actual verbs, API groups, resources, resource names, and non-resource URLs rather than assuming that the role name proves unrestricted access. A RoleBinding limits a ClusterRole grant to its namespace; a ClusterRoleBinding grants it across the cluster."
+		}
+	}
+
 	report.Add(Finding{
-		ID:       "K8S017",
-		Category: "kubernetes",
-		Asset:    asset,
-		Status:   StatusWarning,
-		Severity: "high",
-		Message: fmt.Sprintf(
-			"%s %s grants cluster-admin permissions to %d subject(s) at %s scope.",
-			bindingKind,
-			asset,
-			len(subjects),
-			scope,
-		),
-		Description:    "The built-in cluster-admin ClusterRole grants unrestricted administrative permissions. A RoleBinding limits those permissions to its namespace, while a ClusterRoleBinding grants them across the cluster.",
-		Recommendation: "Review every subject receiving cluster-admin access. Remove unnecessary bindings and grant narrower roles with least-privilege permissions.",
+		ID:             "K8S017",
+		Category:       "kubernetes",
+		Asset:          asset,
+		Status:         StatusWarning,
+		Severity:       "high",
+		Message:        message,
+		Description:    description,
+		Recommendation: "Verify the referenced role's collected permissions and the binding scope. Review every subject receiving this grant, remove unnecessary bindings, and replace broad administrative access with narrower least-privilege roles where operationally appropriate. If role collection was incomplete, restore the required read permissions and rerun the assessment.",
 		Evidence: map[string]any{
-			"binding_kind":  bindingKind,
-			"binding_name":  bindingName,
-			"binding_scope": scope,
-			"namespace":     namespace,
-			"role_kind":     "ClusterRole",
-			"role_name":     "cluster-admin",
-			"subjects":      subjectEvidence,
+			"binding_kind":         bindingKind,
+			"binding_name":         bindingName,
+			"binding_scope":        scope,
+			"namespace":            namespace,
+			"role_kind":            "ClusterRole",
+			"role_name":            "cluster-admin",
+			"role_resolved":        roleResolved,
+			"role_resolution":      roleResolution,
+			"effective_rule_count": len(rules),
+			"role_rules":           roleRules,
+			"binding_metadata":     bindingMetadata,
+			"role_metadata":        roleMetadata,
+			"context_assessment":   contextAssessment,
+			"subjects":             subjectEvidence,
 		},
 	})
 }
@@ -328,6 +418,15 @@ func addKubernetesRBACWildcardFinding(
 		asset = namespace + "/" + bindingName
 	}
 
+	contextAssessment := kubernetesRBACContextAssessment(
+		bindingMetadata,
+		roleMetadata,
+		bindingKind,
+		subjects,
+		true,
+		rules,
+	)
+
 	report.Add(Finding{
 		ID:       "K8S016",
 		Category: "kubernetes",
@@ -344,16 +443,17 @@ func addKubernetesRBACWildcardFinding(
 		Description:    "Unrestricted wildcards in verbs, API groups, or resources can grant principals broader access than intended. Scoped non-resource URL patterns are recorded separately and are not treated as unrestricted wildcards.",
 		Recommendation: "Replace unrestricted wildcards in verbs, API groups, or resources with the minimum required permissions. Review every affected subject and binding; assess non-resource URL patterns according to their actual paths.",
 		Evidence: map[string]any{
-			"binding_kind":     bindingKind,
-			"binding_name":     bindingName,
-			"binding_scope":    scope,
-			"namespace":        namespace,
-			"role_kind":        roleRef.Kind,
-			"role_name":        roleRef.Name,
-			"subjects":         subjectEvidence,
-			"binding_metadata": bindingMetadata,
-			"role_metadata":    roleMetadata,
-			"matching_rules":   matchingRules,
+			"binding_kind":       bindingKind,
+			"binding_name":       bindingName,
+			"binding_scope":      scope,
+			"namespace":          namespace,
+			"role_kind":          roleRef.Kind,
+			"role_name":          roleRef.Name,
+			"subjects":           subjectEvidence,
+			"binding_metadata":   bindingMetadata,
+			"role_metadata":      roleMetadata,
+			"context_assessment": contextAssessment,
+			"matching_rules":     matchingRules,
 		},
 	})
 
@@ -406,7 +506,10 @@ func checkKubernetesRBACDangerousVerbs(
 			}
 			if addKubernetesRBACDangerousVerbFinding(
 				report, "RoleBinding", binding.Name, binding.Namespace,
-				binding.RoleRef, binding.Subjects, rules,
+				binding.RoleRef, binding.Subjects,
+				kubernetesRBACObjectClassification(binding.Labels, binding.Annotations, binding.MetadataCollected),
+				kubernetesRBACRoleObjectClassification(k8s, binding.RoleRef, binding.Namespace),
+				rules,
 			) {
 				findings++
 			}
@@ -424,7 +527,10 @@ func checkKubernetesRBACDangerousVerbs(
 			}
 			if addKubernetesRBACDangerousVerbFinding(
 				report, "ClusterRoleBinding", binding.Name, "",
-				binding.RoleRef, binding.Subjects, rules,
+				binding.RoleRef, binding.Subjects,
+				kubernetesRBACObjectClassification(binding.Labels, binding.Annotations, binding.MetadataCollected),
+				kubernetesRBACRoleObjectClassification(k8s, binding.RoleRef, ""),
+				rules,
 			) {
 				findings++
 			}
@@ -469,6 +575,8 @@ func addKubernetesRBACDangerousVerbFinding(
 	namespace string,
 	roleRef k8sinventory.RBACRoleRef,
 	subjects []k8sinventory.RBACSubject,
+	bindingMetadata map[string]any,
+	roleMetadata map[string]any,
 	rules []k8sinventory.RBACPolicyRule,
 ) bool {
 	matchingRules := make([]map[string]any, 0)
@@ -481,6 +589,7 @@ func addKubernetesRBACDangerousVerbFinding(
 		matchingRules = append(matchingRules, map[string]any{
 			"rule_index":      index,
 			"dangerous_verbs": dangerous,
+			"verbs":           rule.Verbs,
 			"api_groups":      rule.APIGroups,
 			"resources":       rule.Resources,
 			"resource_names":  rule.ResourceNames,
@@ -507,6 +616,15 @@ func addKubernetesRBACDangerousVerbFinding(
 		asset = namespace + "/" + bindingName
 	}
 
+	contextAssessment := kubernetesRBACContextAssessment(
+		bindingMetadata,
+		roleMetadata,
+		bindingKind,
+		subjects,
+		true,
+		rules,
+	)
+
 	report.Add(Finding{
 		ID:       "K8S018",
 		Category: "kubernetes",
@@ -517,17 +635,20 @@ func addKubernetesRBACDangerousVerbFinding(
 			"%s %s grants dangerous RBAC verbs through %s %q.",
 			bindingKind, asset, roleRef.Kind, roleRef.Name,
 		),
-		Description:    "The bind and escalate verbs can enable privilege escalation through RBAC role management. The impersonate verb allows a principal to act as another user, group, or ServiceAccount.",
-		Recommendation: "Remove unnecessary bind, escalate, and impersonate permissions. Restrict role-management permissions to trusted administrators and limit impersonation to explicitly approved identities.",
+		Description:    "The bind and escalate verbs can enable privilege escalation through RBAC role management. Legacy impersonation can allow a principal to act as another user, group, or ServiceAccount, or supply selected identity attributes. Constrained impersonation verbs can authorize specific user-info, ServiceAccount, or node identity modes. The effective scope depends on the granted API groups, resources, verbs, and any resourceNames restrictions.",
+		Recommendation: "Review the binding subjects and each matching RBAC rule. Remove unnecessary bind and escalate permissions, restrict role-management privileges to trusted administrators, and limit impersonation to explicitly approved identity types and names. Preserve legitimate resourceNames restrictions and verify that remaining permissions match the intended operational need.",
 		Evidence: map[string]any{
-			"binding_kind":   bindingKind,
-			"binding_name":   bindingName,
-			"binding_scope":  scope,
-			"namespace":      namespace,
-			"role_kind":      roleRef.Kind,
-			"role_name":      roleRef.Name,
-			"subjects":       subjectEvidence,
-			"matching_rules": matchingRules,
+			"binding_kind":       bindingKind,
+			"binding_name":       bindingName,
+			"binding_scope":      scope,
+			"namespace":          namespace,
+			"role_kind":          roleRef.Kind,
+			"role_name":          roleRef.Name,
+			"subjects":           subjectEvidence,
+			"binding_metadata":   bindingMetadata,
+			"role_metadata":      roleMetadata,
+			"context_assessment": contextAssessment,
+			"matching_rules":     matchingRules,
 		},
 	})
 	return true
@@ -544,37 +665,66 @@ func kubernetesRBACDangerousVerbsForRule(
 		}
 		return false
 	}
-	hasExactVerb := func(target string) bool {
-		for _, verb := range rule.Verbs {
-			if verb == target {
-				return true
-			}
-		}
-		return false
-	}
 
-	dangerous := make([]string, 0, 3)
+	dangerous := make([]string, 0, 7)
 
 	rbacAPI := has(rule.APIGroups, "rbac.authorization.k8s.io")
 	if rbacAPI && (has(rule.Resources, "roles") || has(rule.Resources, "clusterroles")) {
-		if hasExactVerb("bind") {
+		if has(rule.Verbs, "bind") {
 			dangerous = append(dangerous, "bind")
 		}
-		if hasExactVerb("escalate") {
+		if has(rule.Verbs, "escalate") {
 			dangerous = append(dangerous, "escalate")
 		}
 	}
 
+	authenticationAPI := has(rule.APIGroups, "authentication.k8s.io")
 	coreIdentity := has(rule.APIGroups, "")
-	extraIdentity := has(rule.APIGroups, "authentication.k8s.io")
-	impersonationResource := (coreIdentity &&
+
+	// Legacy impersonation: core identities, authentication UIDs,
+	// and named user-extra subresources.
+	legacyCoreIdentity := coreIdentity &&
 		(has(rule.Resources, "users") ||
 			has(rule.Resources, "groups") ||
-			has(rule.Resources, "serviceaccounts"))) ||
-		(extraIdentity && has(rule.Resources, "userextras"))
+			has(rule.Resources, "serviceaccounts"))
 
-	if impersonationResource && hasExactVerb("impersonate") {
+	legacyAuthIdentity := has(rule.Resources, "uids")
+	for _, resource := range rule.Resources {
+		if strings.HasPrefix(resource, "userextras/") &&
+			len(resource) > len("userextras/") {
+			legacyAuthIdentity = true
+			break
+		}
+	}
+
+	if (legacyCoreIdentity || (authenticationAPI && legacyAuthIdentity)) &&
+		has(rule.Verbs, "impersonate") {
 		dangerous = append(dangerous, "impersonate")
+	}
+
+	// Kubernetes constrained identity impersonation.
+	if authenticationAPI {
+		if (has(rule.Resources, "users") ||
+			has(rule.Resources, "groups") ||
+			has(rule.Resources, "uids") ||
+			has(rule.Resources, "userextras")) &&
+			has(rule.Verbs, "impersonate:user-info") {
+			dangerous = append(dangerous, "impersonate:user-info")
+		}
+
+		if has(rule.Resources, "serviceaccounts") &&
+			has(rule.Verbs, "impersonate:serviceaccount") {
+			dangerous = append(dangerous, "impersonate:serviceaccount")
+		}
+
+		if has(rule.Resources, "nodes") {
+			if has(rule.Verbs, "impersonate:arbitrary-node") {
+				dangerous = append(dangerous, "impersonate:arbitrary-node")
+			}
+			if has(rule.Verbs, "impersonate:associated-node") {
+				dangerous = append(dangerous, "impersonate:associated-node")
+			}
+		}
 	}
 
 	return dangerous

@@ -1245,10 +1245,12 @@ function renderFindingDetails(finding) {
         moderate: "Moderate",
         low: "Low",
         informational: "Informational",
-        unclassified: "Unclassified"
+        unclassified: "Unclassified",
+        assessment_blocked: "Assessment Blocked"
     };
 
     const priorityLabels = {
+        assessment_blocked: "Assessment Blocked",
         immediate: "Immediate",
         urgent: "Urgent",
         planned: "Planned",
@@ -1256,8 +1258,17 @@ function renderFindingDetails(finding) {
         manual_review: "Manual Review"
     };
 
-    const bandKey = String(finding.risk_band || "unclassified").toLowerCase();
-    const priorityKey = String(finding.risk_priority || "manual_review").toLowerCase();
+    const assessmentBlocked =
+        String(finding.status || "").toLowerCase() === "error" ||
+        String(finding.risk_band || "").toLowerCase() === "assessment_blocked" ||
+        String(finding.risk_priority || "").toLowerCase() === "assessment_blocked";
+
+    const bandKey = assessmentBlocked
+        ? "assessment_blocked"
+        : String(finding.risk_band || "unclassified").toLowerCase();
+    const priorityKey = assessmentBlocked
+        ? "assessment_blocked"
+        : String(finding.risk_priority || "manual_review").toLowerCase();
 
     const band = safe(bandLabels[bandKey] || "Unclassified");
     const priority = safe(priorityLabels[priorityKey] || "Manual Review");
@@ -1268,7 +1279,8 @@ function renderFindingDetails(finding) {
         urgent: "Review and plan remediation as a high priority.",
         planned: "Include this finding in planned remediation work.",
         routine: "Address through routine maintenance and review.",
-        manual_review: "Review manually; standard risk classification is unavailable."
+        manual_review: "Review manually; standard risk classification is unavailable.",
+        assessment_blocked: "Assessment incomplete or collection failed. This is not a security-risk score. Review collection status and permissions, then rerun the assessment."
     };
 
     const guidance = safe(
@@ -1314,6 +1326,7 @@ function renderFindingDetails(finding) {
 
 function renderRiskOverview(findings) {
     const bands = {
+        assessment_blocked: 0,
         critical: 0,
         very_high: 0,
         moderate: 0,
@@ -1326,7 +1339,17 @@ function renderRiskOverview(findings) {
 
     findings.forEach(function(f) {
         const band = String(f.risk_band || "").toLowerCase();
+        const priority = String(f.risk_priority || "").toLowerCase();
+        const assessmentBlocked =
+            String(f.status || "").toLowerCase() === "error" ||
+            band === "assessment_blocked" ||
+            priority === "assessment_blocked";
         const score = Number(f.risk_score);
+
+        if (assessmentBlocked) {
+            bands.assessment_blocked++;
+            return;
+        }
 
         if (f.risk_score == null || !Number.isFinite(score) ||
             !Object.prototype.hasOwnProperty.call(bands, band) ||
@@ -1357,6 +1380,8 @@ function renderRiskOverview(findings) {
         safe(findings.length) + "</strong></div>" +
         "<div class='risk-metric'><span>Classified Findings</span><strong>" +
         safe(classified.length) + "</strong></div>" +
+        "<div class='risk-metric'><span>Assessment Blocked</span><strong>" +
+        safe(bands.assessment_blocked) + "</strong></div>" +
         "<div class='risk-metric'><span>Unclassified</span><strong>" +
         safe(bands.unclassified) + "</strong></div>" +
         "</div>" +
@@ -1401,12 +1426,13 @@ function renderFindings(findings, allowRemediation) {
     }
 
     const validBands = [
-        "critical", "very_high", "moderate",
-        "low", "informational"
+        "assessment_blocked", "critical", "very_high",
+        "moderate", "low", "informational"
     ];
 
     const validPriorities = [
-        "immediate", "urgent", "planned", "routine"
+        "assessment_blocked", "immediate", "urgent",
+        "planned", "routine"
     ];
 
     // Sort a copy so the original report order is not modified.
@@ -1429,6 +1455,7 @@ function renderFindings(findings, allowRemediation) {
         "<label>Risk band</label>" +
         "<select aria-label='Filter by risk band' data-finding-filter='band'>" +
         "<option value='all'>All risk bands</option>" +
+        "<option value='assessment_blocked'>Assessment Blocked</option>" +
         "<option value='critical'>Critical</option>" +
         "<option value='very_high'>Very High</option>" +
         "<option value='moderate'>Moderate</option>" +
@@ -1441,6 +1468,7 @@ function renderFindings(findings, allowRemediation) {
         "<label>Priority</label>" +
         "<select aria-label='Filter by priority' data-finding-filter='priority'>" +
         "<option value='all'>All priorities</option>" +
+        "<option value='assessment_blocked'>Assessment Blocked</option>" +
         "<option value='immediate'>Immediate</option>" +
         "<option value='urgent'>Urgent</option>" +
         "<option value='planned'>Planned</option>" +
@@ -1454,6 +1482,7 @@ function renderFindings(findings, allowRemediation) {
         "<option value='all'>All findings</option>" +
         "<option value='classified'>Classified</option>" +
         "<option value='unclassified'>Unclassified</option>" +
+        "<option value='assessment_blocked'>Assessment Blocked</option>" +
         "</select></div>" +
 
         "<button type='button' class='secondary' " +
@@ -1475,18 +1504,31 @@ function renderFindings(findings, allowRemediation) {
             ? NaN : Number(f.risk_score);
 
         const rawBand = String(f.risk_band || "").toLowerCase();
-        const classified = Number.isFinite(score) &&
-            validBands.includes(rawBand);
-
-        const band = classified ? rawBand : "unclassified";
-
         const rawPriority = String(
             f.risk_priority || ""
         ).toLowerCase();
 
-        const priority = classified &&
-            validPriorities.includes(rawPriority)
-            ? rawPriority : "manual_review";
+        const assessmentBlocked =
+            String(f.status || "").toLowerCase() === "error" ||
+            rawBand === "assessment_blocked" ||
+            rawPriority === "assessment_blocked";
+
+        const classified = !assessmentBlocked &&
+            Number.isFinite(score) &&
+            validBands.includes(rawBand);
+
+        const band = assessmentBlocked
+            ? "assessment_blocked"
+            : (classified ? rawBand : "unclassified");
+
+        const priority = assessmentBlocked
+            ? "assessment_blocked"
+            : (classified && validPriorities.includes(rawPriority)
+                ? rawPriority : "manual_review");
+
+        const classification = assessmentBlocked
+            ? "assessment_blocked"
+            : (classified ? "classified" : "unclassified");
 
         const actionable = allowRemediation && [
             "warning", "critical", "error"
@@ -1495,7 +1537,7 @@ function renderFindings(findings, allowRemediation) {
         html += "<tr data-risk-band='" + safe(band) +
             "' data-risk-priority='" + safe(priority) +
             "' data-classification='" +
-            (classified ? "classified" : "unclassified") + "'>" +
+            classification + "'>" +
 
             "<td>" + safe(f.id) + "</td>" +
             "<td>" + safe(f.asset || "--") + "</td>" +

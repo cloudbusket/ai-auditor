@@ -37,18 +37,19 @@ type coverageGap struct {
 }
 
 type reportData struct {
-	Report          checks.Report
-	Generated       string
-	Executive       string
-	TotalFindings   int
-	RiskCounts      []riskCount
-	PriorityCounts  []riskCount
-	TopFindings     []checks.Finding
-	Actions         []string
-	Findings        []checks.Finding
-	CoverageSummary coverageSummary
-	CoverageGaps    []coverageGap
-	AWSCost         awsCostSummary
+	Report            checks.Report
+	Generated         string
+	Executive         string
+	TotalFindings     int
+	RiskCounts        []riskCount
+	PriorityCounts    []riskCount
+	AssessmentBlocked int
+	TopFindings       []checks.Finding
+	Actions           []string
+	Findings          []checks.Finding
+	CoverageSummary   coverageSummary
+	CoverageGaps      []coverageGap
+	AWSCost           awsCostSummary
 }
 
 type awsCostCurrencyTotal struct {
@@ -250,6 +251,14 @@ footer{text-align:center;padding:22px;color:var(--muted);font-size:13px}
 
 <section>
 <h2>Risk Overview</h2>
+<p><strong>How to interpret these classifications:</strong> Finding status describes the check outcome. Severity describes the seriousness of the assessed issue. Risk score, risk band, and remediation priority are separate classifications derived from severity. Therefore, a WARNING can have High or Critical severity and a corresponding risk score. WARNING is not itself a severity or risk rating.</p>
+<p><strong>Scoring policy:</strong> Info = 0 (Informational / Routine), Low = 20 (Low / Routine), Medium = 40 (Moderate / Planned), High = 70 (Very High / Urgent), and Critical = 90 (Critical / Immediate). Unknown severity is unclassified and requires manual review.</p>
+{{if .AssessmentBlocked}}
+<div class="finding">
+<h3>Assessment Blocked — {{.AssessmentBlocked}} record(s)</h3>
+<p>These records represent failed or incomplete assessment or collection, not confirmed security exposures. They receive no numeric security-risk score and are excluded from security-risk ranking and remediation action generation. Resolve the collection or assessment issue and reassess before drawing a security conclusion.</p>
+</div>
+{{end}}
 <h3>Risk bands</h3>
 <table><thead><tr><th>Risk band</th><th>Findings</th></tr></thead><tbody>
 {{range .RiskCounts}}<tr><td>{{.Label}}</td><td>{{.Count}}</td></tr>{{end}}
@@ -505,8 +514,17 @@ footer{text-align:center;padding:22px;color:var(--muted);font-size:13px}
 {{if .Findings}}
 {{range .Findings}}
 <div class="finding">
-<div class="finding-head"><h3>{{.ID}} — {{.Message}}</h3><span class="pill">{{.Severity}}</span><span class="pill">{{.RiskPriority}}</span></div>
+<div class="finding-head"><h3>{{.ID}} — {{.Message}}</h3>
+{{if eq (statusLabel .Status) "ERROR"}}
+<span class="pill">Assessment Blocked</span>
+{{else}}
+<span class="pill">{{.Severity}}</span><span class="pill">{{priority .RiskPriority}}</span>
+{{end}}
+</div>
 <p><strong>Category:</strong> {{.Category}} · <strong>Status:</strong> {{.Status}}</p>
+{{if eq (statusLabel .Status) "ERROR"}}
+<p><strong>Assessment blocked:</strong> Collection or assessment failed. This is not a confirmed security exposure. Resolve the issue and reassess before drawing a security conclusion.</p>
+{{end}}
 <p><strong>Asset:</strong> {{if .Asset}}{{.Asset}}{{else}}Not specified{{end}}</p>
 <p><strong>Risk score:</strong> {{score .RiskScore}} · <strong>Risk band:</strong> {{riskBand .RiskBand}}</p>
 {{if .Description}}<h3>Description</h3><p>{{.Description}}</p>{{end}}
@@ -555,17 +573,18 @@ func RenderHTML(report checks.Report) ([]byte, error) {
 	coverageStats, coverageGaps := summarizeCoverage(report.Coverage)
 
 	data := reportData{
-		Report:          report,
-		Generated:       report.GeneratedAt.UTC().Format("02 Jan 2006 15:04:05 UTC"),
-		TotalFindings:   len(report.Findings),
-		RiskCounts:      countRiskBands(report.Findings),
-		PriorityCounts:  countPriorities(report.Findings),
-		TopFindings:     topFindings(report.Findings, 5),
-		Actions:         priorityActions(report.Findings, 5),
-		Findings:        report.Findings,
-		CoverageSummary: coverageStats,
-		CoverageGaps:    coverageGaps,
-		AWSCost:         summarizeAWSCost(report.AWSCostAssessment),
+		Report:            report,
+		Generated:         report.GeneratedAt.UTC().Format("02 Jan 2006 15:04:05 UTC"),
+		TotalFindings:     len(report.Findings),
+		RiskCounts:        countRiskBands(report.Findings),
+		PriorityCounts:    countPriorities(report.Findings),
+		AssessmentBlocked: countAssessmentBlocked(report.Findings),
+		TopFindings:       topFindings(report.Findings, 5),
+		Actions:           priorityActions(report.Findings, 5),
+		Findings:          report.Findings,
+		CoverageSummary:   coverageStats,
+		CoverageGaps:      coverageGaps,
+		AWSCost:           summarizeAWSCost(report.AWSCostAssessment),
 	}
 
 	data.Executive = executiveSummary(report)
@@ -649,12 +668,25 @@ func coverageStatusExplanation(status checks.CoverageStatus) string {
 	}
 }
 
+func countAssessmentBlocked(findings []checks.Finding) int {
+	count := 0
+	for _, finding := range findings {
+		if finding.Status == checks.StatusError {
+			count++
+		}
+	}
+	return count
+}
+
 func countRiskBands(findings []checks.Finding) []riskCount {
-	order := []string{"critical", "very_high", "moderate", "low", "informational", "unclassified"}
+	order := []string{"assessment_blocked", "critical", "very_high", "moderate", "low", "informational", "unclassified"}
 	counts := make(map[string]int)
 
 	for _, finding := range findings {
 		band := strings.ToLower(strings.TrimSpace(finding.RiskBand))
+		if finding.Status == checks.StatusError {
+			band = "assessment_blocked"
+		}
 		if band == "" {
 			band = "unclassified"
 		}
@@ -685,11 +717,14 @@ func countRiskBands(findings []checks.Finding) []riskCount {
 }
 
 func countPriorities(findings []checks.Finding) []riskCount {
-	order := []string{"immediate", "urgent", "planned", "routine", "manual_review"}
+	order := []string{"assessment_blocked", "immediate", "urgent", "planned", "routine", "manual_review"}
 	counts := make(map[string]int)
 
 	for _, finding := range findings {
 		priority := strings.ToLower(strings.TrimSpace(finding.RiskPriority))
+		if finding.Status == checks.StatusError {
+			priority = "assessment_blocked"
+		}
 		if priority == "" {
 			priority = "manual_review"
 		}
@@ -719,7 +754,13 @@ func countPriorities(findings []checks.Finding) []riskCount {
 }
 
 func topFindings(findings []checks.Finding, limit int) []checks.Finding {
-	result := append([]checks.Finding(nil), findings...)
+	result := make([]checks.Finding, 0, len(findings))
+	for _, finding := range findings {
+		if finding.Status == checks.StatusError {
+			continue
+		}
+		result = append(result, finding)
+	}
 	sort.SliceStable(result, func(i, j int) bool {
 		left, right := result[i].RiskScore, result[j].RiskScore
 		if left == nil && right != nil {
@@ -778,6 +819,9 @@ func executiveSummary(report checks.Report) string {
 
 	critical, high, medium, low := 0, 0, 0, 0
 	for _, finding := range report.Findings {
+		if finding.Status == checks.StatusError {
+			continue
+		}
 		switch strings.ToLower(strings.TrimSpace(finding.Severity)) {
 		case "critical":
 			critical++
@@ -790,15 +834,22 @@ func executiveSummary(report checks.Report) string {
 		}
 	}
 
-	return fmt.Sprintf(
-		"The audit completed with overall status %s and recorded %d finding(s): %d critical, %d high, %d medium, and %d low. Review the highest-priority findings first, then validate the recommended actions against your operational requirements.",
+	blocked := countAssessmentBlocked(report.Findings)
+	assessed := total - blocked
+	summary := fmt.Sprintf(
+		"The audit completed with overall status %s and recorded %d finding(s) from assessed checks: %d critical, %d high, %d medium, and %d low.",
 		strings.ToUpper(string(report.OverallStatus)),
-		total,
+		assessed,
 		critical,
 		high,
 		medium,
 		low,
 	)
+	if blocked > 0 {
+		summary += fmt.Sprintf(" It also recorded %d assessment-blocked record(s), which indicate collection or assessment failures and are not confirmed security exposures.", blocked)
+	}
+	summary += " Review the highest-priority findings first, then validate the recommended actions against your operational requirements."
+	return summary
 }
 
 func displayLabel(value string) string {

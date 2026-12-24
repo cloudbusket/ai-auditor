@@ -7,6 +7,16 @@ func applyRisk(f *Finding) {
 		return
 	}
 
+	// Assessment errors describe incomplete or failed collection, not
+	// confirmed security exposure. Keep them visible but do not assign
+	// a numeric security-risk score.
+	if f.Status == StatusError {
+		f.RiskScore = nil
+		f.RiskBand = "assessment_blocked"
+		f.RiskPriority = "assessment_blocked"
+		return
+	}
+
 	var score int
 	switch f.Severity {
 	case "info":

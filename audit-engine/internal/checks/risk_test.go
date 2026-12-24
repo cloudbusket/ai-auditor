@@ -47,6 +47,50 @@ func TestApplyRiskUnknownSeverityUnscored(t *testing.T) {
 	}
 }
 
+func TestApplyRiskAssessmentErrorIsNotSecurityScored(t *testing.T) {
+	f := Finding{
+		Status:   StatusError,
+		Severity: "high",
+	}
+	applyRisk(&f)
+
+	if f.RiskScore != nil {
+		t.Fatalf("assessment error must not receive a security-risk score: %v", *f.RiskScore)
+	}
+	if f.RiskBand != "assessment_blocked" ||
+		f.RiskPriority != "assessment_blocked" {
+		t.Fatalf("unexpected assessment-error metadata: band=%q priority=%q",
+			f.RiskBand, f.RiskPriority)
+	}
+}
+
+func TestReportNormalizeKeepsAssessmentErrorsUnscored(t *testing.T) {
+	report := Report{
+		Findings: []Finding{
+			{
+				ID:       "COLLECT001",
+				Status:   StatusError,
+				Severity: "high",
+			},
+		},
+	}
+	report.Normalize()
+
+	if len(report.Findings) != 1 {
+		t.Fatalf("expected one finding, got %d", len(report.Findings))
+	}
+	f := report.Findings[0]
+	if f.RiskScore != nil ||
+		f.RiskBand != "assessment_blocked" ||
+		f.RiskPriority != "assessment_blocked" {
+		t.Fatalf("normalization assigned unexpected risk metadata: %+v", f)
+	}
+	if report.Summary.Errors != 1 || report.OverallStatus != StatusError {
+		t.Fatalf("assessment error lost its report status: summary=%+v overall=%q",
+			report.Summary, report.OverallStatus)
+	}
+}
+
 func TestReportNormalizeDerivesRisk(t *testing.T) {
 	report := Report{
 		Findings: []Finding{

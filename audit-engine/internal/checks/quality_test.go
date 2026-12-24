@@ -96,6 +96,48 @@ func TestValidateQualityRiskMismatch(t *testing.T) {
 	}
 }
 
+func TestValidateQualityAcceptsUnscoredAssessmentError(t *testing.T) {
+	f := qualityTestFinding()
+	f.Status = StatusError
+	f.Severity = "high"
+	applyRisk(&f)
+	f.Fingerprint = stableFingerprint(f)
+
+	report := Report{
+		OverallStatus: StatusError,
+		Summary:       Summary{Errors: 1},
+		Findings:      []Finding{f},
+	}
+
+	diagnostics := ValidateQuality(report)
+	if hasQualityCode(diagnostics, "AQ004") {
+		t.Fatalf("correctly unscored assessment error must pass risk validation: %+v", diagnostics)
+	}
+}
+
+func TestValidateQualityRejectsScoredAssessmentError(t *testing.T) {
+	f := qualityTestFinding()
+	f.Status = StatusError
+	f.Severity = "high"
+	applyRisk(&f)
+
+	wrongScore := 70
+	f.RiskScore = &wrongScore
+	f.RiskBand = "very_high"
+	f.RiskPriority = "urgent"
+
+	report := Report{
+		OverallStatus: StatusError,
+		Summary:       Summary{Errors: 1},
+		Findings:      []Finding{f},
+	}
+
+	diagnostics := ValidateQuality(report)
+	if !hasQualityCode(diagnostics, "AQ004") {
+		t.Fatalf("expected AQ004 for scored assessment error, got: %+v", diagnostics)
+	}
+}
+
 func TestValidateQualityMissingIdentityFields(t *testing.T) {
 	f := qualityTestFinding()
 	f.ID = ""

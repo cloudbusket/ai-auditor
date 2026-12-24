@@ -9,6 +9,70 @@ import (
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/cloud"
 )
 
+func TestCountRiskBandsSeparatesAssessmentBlocked(t *testing.T) {
+	score := 70
+	findings := []checks.Finding{
+		{
+			Status:    checks.StatusWarning,
+			Severity:  "high",
+			RiskScore: &score,
+			RiskBand:  "very_high",
+		},
+		{
+			Status:       checks.StatusError,
+			Severity:     "high",
+			RiskScore:    &score,
+			RiskBand:     "very_high",
+			RiskPriority: "urgent",
+		},
+	}
+
+	counts := countRiskBands(findings)
+	got := make(map[string]int)
+	for _, item := range counts {
+		got[item.Label] = item.Count
+	}
+
+	if got["Very High"] != 1 {
+		t.Errorf("Very High count = %d, want 1", got["Very High"])
+	}
+	if got["Assessment Blocked"] != 1 {
+		t.Errorf("Assessment Blocked count = %d, want 1", got["Assessment Blocked"])
+	}
+	if got["Unclassified"] != 0 {
+		t.Errorf("Unclassified count = %d, want 0", got["Unclassified"])
+	}
+}
+
+func TestCountPrioritiesSeparatesAssessmentBlocked(t *testing.T) {
+	findings := []checks.Finding{
+		{
+			Status:       checks.StatusWarning,
+			RiskPriority: "urgent",
+		},
+		{
+			Status:       checks.StatusError,
+			RiskPriority: "urgent",
+		},
+	}
+
+	counts := countPriorities(findings)
+	got := make(map[string]int)
+	for _, item := range counts {
+		got[item.Label] = item.Count
+	}
+
+	if got["Urgent"] != 1 {
+		t.Errorf("Urgent count = %d, want 1", got["Urgent"])
+	}
+	if got["Assessment Blocked"] != 1 {
+		t.Errorf("Assessment Blocked count = %d, want 1", got["Assessment Blocked"])
+	}
+	if got["Manual Review"] != 0 {
+		t.Errorf("Manual Review count = %d, want 0", got["Manual Review"])
+	}
+}
+
 func TestRenderHTMLIncludesExecutiveSummaryAndFindings(t *testing.T) {
 	score := 90
 
@@ -85,6 +149,175 @@ func TestRenderHTMLIncludesExecutiveSummaryAndFindings(t *testing.T) {
 		if !strings.Contains(output, value) {
 			t.Errorf("HTML report missing expected content %q", value)
 		}
+	}
+}
+
+func TestRenderHTMLDoesNotScoreLegacyAssessmentErrors(t *testing.T) {
+	score := 95
+	report := checks.Report{
+		GeneratedAt: time.Now().UTC(),
+		Findings: []checks.Finding{
+			{
+				ID:           "TEST-ERROR",
+				Status:       checks.StatusError,
+				Severity:     "critical",
+				Message:      "Resource collection failed",
+				RiskScore:    &score,
+				RiskBand:     "very_high",
+				RiskPriority: "urgent",
+			},
+		},
+	}
+
+	html, err := RenderHTML(report)
+	if err != nil {
+		t.Fatalf("RenderHTML() error = %v", err)
+	}
+
+	output := string(html)
+	if strings.Contains(output, "Risk score:</strong> 95") ||
+		strings.Contains(output, "<strong>Risk:</strong> 95") {
+		t.Error("assessment error was rendered with a numeric security-risk score")
+	}
+	if !strings.Contains(output, "Assessment Blocked") {
+		t.Error("assessment error was not classified as Assessment Blocked")
+	}
+	findingStart := strings.Index(output, "TEST-ERROR")
+	if findingStart < 0 {
+		t.Fatal("rendered report is missing TEST-ERROR")
+	}
+	findingEnd := strings.Index(output[findingStart:], "</section>")
+	if findingEnd < 0 {
+		findingEnd = len(output) - findingStart
+	}
+	findingHTML := output[findingStart : findingStart+findingEnd]
+	if strings.Contains(findingHTML, "urgent") ||
+		strings.Contains(findingHTML, "very_high") ||
+		strings.Contains(findingHTML, "Very High") {
+		t.Error("assessment error retained stale risk classification in finding markup")
+	}
+}
+
+func TestRenderHTMLSeparatesAssessmentBlockedFromSecurityPriority(t *testing.T) {
+	confirmedScore := 70
+	blockedScore := 95
+
+	report := checks.Report{
+		GeneratedAt:   time.Now().UTC(),
+		OverallStatus: checks.StatusError,
+		Findings: []checks.Finding{
+			{
+				ID:             "CONFIRMED001",
+				Status:         checks.StatusWarning,
+				Severity:       "high",
+				Message:        "Confirmed high-severity configuration issue",
+				Recommendation: "Correct the confirmed configuration issue",
+				RiskScore:      &confirmedScore,
+				RiskBand:       "very_high",
+				RiskPriority:   "urgent",
+			},
+			{
+				ID:             "BLOCKED001",
+				Status:         checks.StatusError,
+				Severity:       "critical",
+				Message:        "Collection failed for a resource",
+				Recommendation: "Retry collection after correcting access",
+				RiskScore:      &blockedScore,
+				RiskBand:       "very_high",
+				RiskPriority:   "urgent",
+			},
+		},
+	}
+
+	html, err := RenderHTML(report)
+	if err != nil {
+		t.Fatalf("RenderHTML() error = %v", err)
+	}
+	output := string(html)
+
+	for _, required := range []string{
+		"Assessment Blocked — 1 record(s)",
+		"not confirmed security exposures",
+		"excluded from security-risk ranking and remediation action generation",
+		"Severity describes the seriousness of the assessed issue",
+		"Confirmed high-severity configuration issue",
+		"Collection failed for a resource",
+		"Correct the confirmed configuration issue",
+		"Retry collection after correcting access",
+	} {
+		if !strings.Contains(output, required) {
+			t.Errorf("HTML report missing expected content %q", required)
+		}
+	}
+
+	executiveStart := strings.Index(output, "<h2>Executive Summary</h2>")
+	riskStart := strings.Index(output, "<h2>Risk Overview</h2>")
+	if executiveStart < 0 || riskStart < 0 || riskStart <= executiveStart {
+		t.Fatal("could not locate Executive Summary and Risk Overview sections")
+	}
+	executiveHTML := output[executiveStart:riskStart]
+	if !strings.Contains(executiveHTML, "recorded 1 finding(s) from assessed checks: 0 critical, 1 high") {
+		t.Errorf("executive summary incorrectly counts assessment errors as security findings: %s", executiveHTML)
+	}
+	if !strings.Contains(executiveHTML, "1 assessment-blocked record(s)") {
+		t.Errorf("executive summary does not disclose the blocked assessment: %s", executiveHTML)
+	}
+
+	actionsStart := strings.Index(output, "<h2>Priority Actions</h2>")
+	highestStart := strings.Index(output, "<h2>Highest-Risk Findings</h2>")
+	if actionsStart < 0 || highestStart < 0 || highestStart <= actionsStart {
+		t.Fatal("could not locate Priority Actions and Highest-Risk Findings sections")
+	}
+	actionsHTML := output[actionsStart:highestStart]
+	if !strings.Contains(actionsHTML, "Correct the confirmed configuration issue") {
+		t.Error("priority actions omitted the confirmed finding recommendation")
+	}
+	if strings.Contains(actionsHTML, "Retry collection after correcting access") {
+		t.Error("priority actions incorrectly include an assessment-blocked recommendation")
+	}
+
+	coverageStart := strings.Index(output, "<h2>Audit Coverage</h2>")
+	if coverageStart < 0 || coverageStart <= highestStart {
+		t.Fatal("could not locate Audit Coverage after Highest-Risk Findings")
+	}
+	highestHTML := output[highestStart:coverageStart]
+	if strings.Contains(highestHTML, "BLOCKED001") {
+		t.Error("assessment-blocked finding incorrectly appears in Highest-Risk Findings")
+	}
+	if !strings.Contains(highestHTML, "CONFIRMED001") {
+		t.Error("confirmed security finding is missing from Highest-Risk Findings")
+	}
+
+	detailsStart := strings.Index(output, "<h2>Detailed Findings</h2>")
+	limitationsStart := strings.Index(output, "<h2>Report Limitations</h2>")
+	if detailsStart < 0 || limitationsStart < 0 || limitationsStart <= detailsStart {
+		t.Fatal("could not locate Detailed Findings and Report Limitations sections")
+	}
+	detailsHTML := output[detailsStart:limitationsStart]
+	if !strings.Contains(detailsHTML, "BLOCKED001") {
+		t.Error("assessment-blocked finding disappeared from Detailed Findings")
+	}
+	if !strings.Contains(detailsHTML, "Assessment blocked:") {
+		t.Error("detailed assessment-blocked finding lacks an explanation")
+	}
+	if !strings.Contains(detailsHTML, `<span class="pill">Assessment Blocked</span>`) {
+		t.Error("detailed assessment-blocked finding lacks the Assessment Blocked badge")
+	}
+	blockedStart := strings.Index(detailsHTML, "BLOCKED001")
+	if blockedStart < 0 {
+		t.Fatal("could not locate BLOCKED001 in detailed findings")
+	}
+	blockedHeaderEnd := strings.Index(detailsHTML[blockedStart:], "</div>")
+	if blockedHeaderEnd < 0 {
+		t.Fatal("could not locate BLOCKED001 finding header boundary")
+	}
+	blockedHeader := detailsHTML[blockedStart : blockedStart+blockedHeaderEnd]
+	if strings.Contains(blockedHeader, `<span class="pill">critical</span>`) ||
+		strings.Contains(blockedHeader, `<span class="pill">Urgent</span>`) {
+		t.Error("assessment-blocked finding displays stale severity or priority badges")
+	}
+	if strings.Contains(detailsHTML, "Risk score:</strong> 95/100") {
+		t.Error("assessment-blocked finding retained a numeric risk score")
 	}
 }
 
