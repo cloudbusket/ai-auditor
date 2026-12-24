@@ -28,7 +28,33 @@ func RunAppSecChecks(ctx context.Context, scanner appsec.Scanner, config appsec.
 		return report
 	}
 
+	source := "application"
+	if scanner != nil {
+		source = scanner.Name()
+		if source == "" {
+			source = "application"
+		}
+	}
+
+	addCoverage := func(status CoverageStatus, message string, scanStartedAt, scanCompletedAt time.Time) {
+		if scanStartedAt.IsZero() || scanCompletedAt.IsZero() {
+			scanStartedAt = startedAt
+			scanCompletedAt = time.Now().UTC()
+		}
+
+		report.AddCoverage(Coverage{
+			Provider:    source,
+			Category:    "dependency_vulnerabilities",
+			Status:      status,
+			Message:     message,
+			StartedAt:   scanStartedAt,
+			CompletedAt: scanCompletedAt,
+			DurationMs:  scanCompletedAt.Sub(scanStartedAt).Milliseconds(),
+		})
+	}
+
 	if scanner == nil {
+		addCoverage(CoverageNotConfigured, "No application security scanner was configured.", time.Time{}, time.Time{})
 		report.Add(Finding{
 			ID:             "APPSEC000",
 			Category:       "application",
@@ -41,9 +67,8 @@ func RunAppSecChecks(ctx context.Context, scanner appsec.Scanner, config appsec.
 		return finish(ModuleFailed, "No application security scanner was configured.")
 	}
 
-	source := scanner.Name()
-
 	if err := ctx.Err(); err != nil {
+		addCoverage(CoverageError, "Application security scan was cancelled or its context deadline expired.", time.Time{}, time.Time{})
 		report.Add(Finding{
 			ID:             "APPSEC000",
 			Source:         source,
@@ -59,11 +84,17 @@ func RunAppSecChecks(ctx context.Context, scanner appsec.Scanner, config appsec.
 	}
 
 	if !scanner.Available(ctx) {
-		return finish(ModuleSkipped, source+" CLI is unavailable; application security scanning was skipped.")
+		message := source + " CLI is unavailable; application security scanning was skipped."
+		addCoverage(CoverageNotConfigured, message, time.Time{}, time.Time{})
+		return finish(ModuleSkipped, message)
 	}
 
 	result, err := scanner.Scan(ctx, config)
+	if result.Scanner != "" {
+		source = result.Scanner
+	}
 	if err != nil {
+		addCoverage(CoverageError, "Application security scan failed: "+err.Error(), result.StartedAt, result.CompletedAt)
 		report.Add(Finding{
 			ID:             "APPSEC000",
 			Source:         source,
@@ -78,16 +109,13 @@ func RunAppSecChecks(ctx context.Context, scanner appsec.Scanner, config appsec.
 		return finish(ModuleFailed, "Application security scan failed.")
 	}
 
-	if result.Scanner != "" {
-		source = result.Scanner
-	}
-
 	if !result.Success {
 		message := result.Error
 		if message == "" {
 			message = "The scanner did not complete successfully."
 		}
 
+		addCoverage(CoverageError, "Application security scan failed: "+message, result.StartedAt, result.CompletedAt)
 		report.Add(Finding{
 			ID:             "APPSEC000",
 			Source:         source,
@@ -103,6 +131,7 @@ func RunAppSecChecks(ctx context.Context, scanner appsec.Scanner, config appsec.
 	}
 
 	if len(result.Vulnerabilities) == 0 {
+		addCoverage(CoverageCompleted, "Application dependency vulnerability scan completed successfully.", result.StartedAt, result.CompletedAt)
 		report.Add(Finding{
 			ID:       "APPSEC001",
 			Source:   source,
@@ -176,5 +205,6 @@ func RunAppSecChecks(ctx context.Context, scanner appsec.Scanner, config appsec.
 		})
 	}
 
+	addCoverage(CoverageCompleted, "Application dependency vulnerability scan completed successfully; vulnerabilities were found.", result.StartedAt, result.CompletedAt)
 	return finish(ModuleCompleted, "Application security scan completed; vulnerabilities were found.")
 }

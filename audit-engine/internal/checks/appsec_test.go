@@ -30,6 +30,37 @@ func (m *mockAppSecScanner) Scan(
 	return m.result, m.err
 }
 
+func assertAppSecCoverage(t *testing.T, report Report, expected CoverageStatus) {
+	t.Helper()
+
+	if len(report.Coverage) != 1 {
+		t.Fatalf("expected 1 coverage record, got %d: %+v", len(report.Coverage), report.Coverage)
+	}
+
+	coverage := report.Coverage[0]
+	if coverage.Provider != "snyk" {
+		t.Errorf("expected coverage provider snyk, got %q", coverage.Provider)
+	}
+	if coverage.Category != "dependency_vulnerabilities" {
+		t.Errorf("unexpected coverage category %q", coverage.Category)
+	}
+	if coverage.Status != expected {
+		t.Errorf("expected coverage status %q, got %q", expected, coverage.Status)
+	}
+	if coverage.StartedAt.IsZero() || coverage.CompletedAt.IsZero() {
+		t.Errorf("expected non-zero coverage timestamps, got start=%v complete=%v", coverage.StartedAt, coverage.CompletedAt)
+	}
+	if coverage.CompletedAt.Before(coverage.StartedAt) {
+		t.Errorf("coverage completion precedes start: start=%v complete=%v", coverage.StartedAt, coverage.CompletedAt)
+	}
+	if coverage.DurationMs < 0 {
+		t.Errorf("expected non-negative coverage duration, got %d", coverage.DurationMs)
+	}
+	if coverage.ResourceCount != 0 {
+		t.Errorf("expected resource count 0 when dependency count is unavailable, got %d", coverage.ResourceCount)
+	}
+}
+
 func TestRunAppSecChecksScannerUnavailable(t *testing.T) {
 	scanner := &mockAppSecScanner{available: false}
 
@@ -62,6 +93,8 @@ func TestRunAppSecChecksScannerUnavailable(t *testing.T) {
 	if report.OverallStatus != StatusPass {
 		t.Errorf("expected overall status pass when optional scan is skipped, got %s", report.OverallStatus)
 	}
+
+	assertAppSecCoverage(t, report, CoverageNotConfigured)
 }
 
 func TestRunAppSecChecksScanError(t *testing.T) {
@@ -83,6 +116,8 @@ func TestRunAppSecChecksScanError(t *testing.T) {
 	if len(report.Modules) != 1 || report.Modules[0].Status != ModuleFailed {
 		t.Errorf("expected one failed appsec module, got %+v", report.Modules)
 	}
+
+	assertAppSecCoverage(t, report, CoverageError)
 }
 
 func TestRunAppSecChecksCleanScan(t *testing.T) {
@@ -108,6 +143,8 @@ func TestRunAppSecChecksCleanScan(t *testing.T) {
 	if report.Findings[0].Status != StatusPass {
 		t.Errorf("expected pass, got %s", report.Findings[0].Status)
 	}
+
+	assertAppSecCoverage(t, report, CoverageCompleted)
 }
 
 func TestRunAppSecChecksVulnerabilityMapping(t *testing.T) {
@@ -184,6 +221,8 @@ func TestRunAppSecChecksVulnerabilityMapping(t *testing.T) {
 	if report.Summary.Warnings != 2 {
 		t.Errorf("expected 2 warnings, got %d", report.Summary.Warnings)
 	}
+
+	assertAppSecCoverage(t, report, CoverageCompleted)
 }
 
 func TestRunAppSecChecksCancelledContext(t *testing.T) {
@@ -219,6 +258,69 @@ func TestRunAppSecChecksCancelledContext(t *testing.T) {
 	if report.OverallStatus != StatusError {
 		t.Errorf("expected overall error, got %s", report.OverallStatus)
 	}
+
+	assertAppSecCoverage(t, report, CoverageError)
+}
+
+func TestRunAppSecChecksNilScannerCoverage(t *testing.T) {
+	report := RunAppSecChecks(
+		context.Background(),
+		nil,
+		appsec.ScannerConfig{TargetPath: "/tmp/project"},
+	)
+
+	if len(report.Findings) != 1 || report.Findings[0].ID != "APPSEC000" {
+		t.Fatalf("expected existing APPSEC000 finding, got %+v", report.Findings)
+	}
+	if len(report.Modules) != 1 || report.Modules[0].Status != ModuleFailed {
+		t.Fatalf("expected one failed appsec module, got %+v", report.Modules)
+	}
+	if len(report.Coverage) != 1 {
+		t.Fatalf("expected one coverage record, got %+v", report.Coverage)
+	}
+
+	coverage := report.Coverage[0]
+	if coverage.Provider != "application" {
+		t.Errorf("expected provider application, got %q", coverage.Provider)
+	}
+	if coverage.Category != "dependency_vulnerabilities" {
+		t.Errorf("unexpected coverage category %q", coverage.Category)
+	}
+	if coverage.Status != CoverageNotConfigured {
+		t.Errorf("expected not_configured coverage, got %q", coverage.Status)
+	}
+	if coverage.StartedAt.IsZero() || coverage.CompletedAt.IsZero() {
+		t.Errorf("expected non-zero coverage timestamps, got %+v", coverage)
+	}
+}
+
+func TestRunAppSecChecksUnsuccessfulResultCoverage(t *testing.T) {
+	scanner := &mockAppSecScanner{
+		available: true,
+		result: appsec.ScanResult{
+			Scanner: "snyk",
+			Success: false,
+			Error:   "scanner returned an unsuccessful result",
+		},
+	}
+
+	report := RunAppSecChecks(
+		context.Background(),
+		scanner,
+		appsec.ScannerConfig{TargetPath: "/tmp/project"},
+	)
+
+	if len(report.Findings) != 1 || report.Findings[0].ID != "APPSEC000" {
+		t.Fatalf("expected existing APPSEC000 finding, got %+v", report.Findings)
+	}
+	if report.OverallStatus != StatusError {
+		t.Errorf("expected overall error, got %q", report.OverallStatus)
+	}
+	if len(report.Modules) != 1 || report.Modules[0].Status != ModuleFailed {
+		t.Fatalf("expected one failed appsec module, got %+v", report.Modules)
+	}
+
+	assertAppSecCoverage(t, report, CoverageError)
 }
 
 func TestRunAppSecChecksMissingAdvisoryIDHasStableFingerprint(t *testing.T) {

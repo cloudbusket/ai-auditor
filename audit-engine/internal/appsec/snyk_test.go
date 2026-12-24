@@ -238,6 +238,34 @@ func TestSnykScannerScanWithFakeCLI(t *testing.T) {
 			wantError:    true,
 		},
 		{
+			name:     "multiple projects with vulnerabilities",
+			exitCode: 1,
+			output: `[
+				{"vulnerabilities":[
+					{"id":"TEST-101","title":"First","severity":"high","name":"package-a","version":"1.0.0"}
+				]},
+				{"vulnerabilities":[
+					{"id":"TEST-102","title":"Second","severity":"critical","name":"package-b","version":"2.0.0"}
+				]}
+			]`,
+			wantSuccess:  true,
+			wantFindings: 2,
+		},
+		{
+			name:         "multiple clean projects",
+			exitCode:     0,
+			output:       `[{"vulnerabilities":[]},{"vulnerabilities":[]}]`,
+			wantSuccess:  true,
+			wantFindings: 0,
+		},
+		{
+			name:        "multiple projects with invalid project",
+			exitCode:    0,
+			output:      `[{"vulnerabilities":[]},{"ok":true}]`,
+			wantSuccess: false,
+			wantError:   true,
+		},
+		{
 			name:        "malformed JSON",
 			exitCode:    0,
 			output:      `{invalid-json`,

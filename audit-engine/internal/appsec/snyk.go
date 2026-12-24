@@ -139,9 +139,45 @@ type snykJSON struct {
 	Vulnerabilities []snykVulnerability `json:"vulnerabilities"`
 }
 
-// parseSnykJSON requires an explicit vulnerabilities array. A missing or null
-// field must never be interpreted as a clean scan.
+// parseSnykJSON requires an explicit vulnerabilities array on single-project
+// JSON objects or on every item in a multi-project JSON array. A missing or
+// null field must never be interpreted as a clean scan.
 func parseSnykJSON(output []byte) (snykJSON, error) {
+	trimmed := bytes.TrimSpace(output)
+	if len(trimmed) == 0 {
+		return snykJSON{}, fmt.Errorf(
+			"unable to parse Snyk JSON output: empty output",
+		)
+	}
+
+	if trimmed[0] == '[' {
+		var rawItems []json.RawMessage
+		if err := json.Unmarshal(trimmed, &rawItems); err != nil {
+			return snykJSON{}, fmt.Errorf("unable to parse Snyk JSON output: %w", err)
+		}
+		if len(rawItems) == 0 {
+			return snykJSON{}, fmt.Errorf(
+				"invalid Snyk JSON output: empty project array",
+			)
+		}
+
+		merged := snykJSON{
+			Vulnerabilities: make([]snykVulnerability, 0),
+		}
+		for _, item := range rawItems {
+			parsed, err := parseSingleSnykJSON(item)
+			if err != nil {
+				return snykJSON{}, err
+			}
+			merged.Vulnerabilities = append(merged.Vulnerabilities, parsed.Vulnerabilities...)
+		}
+		return merged, nil
+	}
+
+	return parseSingleSnykJSON(trimmed)
+}
+
+func parseSingleSnykJSON(output []byte) (snykJSON, error) {
 	var envelope struct {
 		Vulnerabilities json.RawMessage `json:"vulnerabilities"`
 	}
