@@ -175,7 +175,7 @@ func TestDashboardPageIncludesRiskOverview(t *testing.T) {
 		"Maximum Finding Risk",
 		"Assessment Blocked",
 		"assessment_blocked: 0",
-                "String(f.status || \"\").toLowerCase() === \"error\"",
+		"String(f.status || \"\").toLowerCase() === \"error\"",
 		"if (assessmentBlocked)",
 		"This is not a security-risk score.",
 		"Classified Findings",
