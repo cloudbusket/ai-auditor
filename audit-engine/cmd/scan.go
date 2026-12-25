@@ -87,18 +87,26 @@ security checks and combine their findings into one audit report.`,
 					cloud.AWSCostOptimizationHubRegion,
 				)
 				if err != nil {
-					return fmt.Errorf("initialize AWS Cost Optimization Hub collector: %w", err)
+					awsCostAssessor = awsCostInitErrorAssessor{
+						err:    err,
+						region: cloud.AWSCostOptimizationHubRegion,
+					}
+				} else {
+					awsCostAssessor = costAssessor
 				}
-				awsCostAssessor = costAssessor
 
 				computeOptimizerAssessor, err := cloud.NewAWSComputeOptimizerCollector(
 					ctx,
 					scanAWSRegion,
 				)
 				if err != nil {
-					return fmt.Errorf("initialize AWS Compute Optimizer collector: %w", err)
+					awsComputeOptimizerAssessor = awsComputeOptimizerInitErrorAssessor{
+						err:    err,
+						region: scanAWSRegion,
+					}
+				} else {
+					awsComputeOptimizerAssessor = computeOptimizerAssessor
 				}
-				awsComputeOptimizerAssessor = computeOptimizerAssessor
 			}
 		}
 
