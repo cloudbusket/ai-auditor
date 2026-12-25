@@ -95,17 +95,55 @@ func (c *AWSCollector) Discover(
 		defer cancel()
 	}
 
+	identityStarted := time.Now().UTC()
 	identity, err := c.STSClient.GetCallerIdentity(
 		ctx,
 		&sts.GetCallerIdentityInput{},
 	)
+	identityCompleted := time.Now().UTC()
 	if err != nil {
+		inv.Coverage = append(inv.Coverage, Coverage{
+			Provider:      ProviderAWS,
+			Category:      "account_identity",
+			Status:        classifyAWSError(err),
+			ResourceCount: 0,
+			Message:       err.Error(),
+			StartedAt:     identityStarted,
+			CompletedAt:   identityCompleted,
+			DurationMs:    identityCompleted.Sub(identityStarted).Milliseconds(),
+		})
 		return inv, fmt.Errorf("get AWS account identity: %w", err)
 	}
 
-	if identity.Account != nil {
-		inv.AccountID = *identity.Account
+	accountID := ""
+	if identity != nil && identity.Account != nil {
+		accountID = strings.TrimSpace(*identity.Account)
 	}
+	if accountID == "" {
+		identityErr := fmt.Errorf("AWS account identity response did not include an account ID")
+		inv.Coverage = append(inv.Coverage, Coverage{
+			Provider:      ProviderAWS,
+			Category:      "account_identity",
+			Status:        CoverageError,
+			ResourceCount: 0,
+			Message:       identityErr.Error(),
+			StartedAt:     identityStarted,
+			CompletedAt:   identityCompleted,
+			DurationMs:    identityCompleted.Sub(identityStarted).Milliseconds(),
+		})
+		return inv, fmt.Errorf("get AWS account identity: %w", identityErr)
+	}
+	inv.AccountID = accountID
+
+	inv.Coverage = append(inv.Coverage, Coverage{
+		Provider:      ProviderAWS,
+		Category:      "account_identity",
+		Status:        CoverageCompleted,
+		ResourceCount: 1,
+		StartedAt:     identityStarted,
+		CompletedAt:   identityCompleted,
+		DurationMs:    identityCompleted.Sub(identityStarted).Milliseconds(),
+	})
 
 	started := time.Now().UTC()
 
