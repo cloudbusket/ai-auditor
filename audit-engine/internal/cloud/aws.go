@@ -11,6 +11,7 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/aws-sdk-go-v2/service/organizations"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go"
 )
@@ -33,11 +34,26 @@ type AWSEC2API interface {
 	) (*ec2.DescribeInstancesOutput, error)
 }
 
-// AWSCollector discovers AWS account and EC2 resources.
+// AWSOrganizationsAPI defines the Organizations operations required by the AWS collector.
+type AWSOrganizationsAPI interface {
+	DescribeOrganization(
+		ctx context.Context,
+		params *organizations.DescribeOrganizationInput,
+		optFns ...func(*organizations.Options),
+	) (*organizations.DescribeOrganizationOutput, error)
+	ListAccounts(
+		ctx context.Context,
+		params *organizations.ListAccountsInput,
+		optFns ...func(*organizations.Options),
+	) (*organizations.ListAccountsOutput, error)
+}
+
+// AWSCollector discovers AWS account, Organizations, and EC2 resources.
 type AWSCollector struct {
-	STSClient AWSSTSAPI
-	EC2Client AWSEC2API
-	Region    string
+	STSClient           AWSSTSAPI
+	EC2Client           AWSEC2API
+	OrganizationsClient AWSOrganizationsAPI
+	Region              string
 }
 
 // NewAWSCollector creates an AWS collector using the default credential chain.
@@ -63,9 +79,10 @@ func NewAWSCollector(
 	}
 
 	return &AWSCollector{
-		STSClient: sts.NewFromConfig(cfg),
-		EC2Client: ec2.NewFromConfig(cfg),
-		Region:    cfg.Region,
+		STSClient:           sts.NewFromConfig(cfg),
+		EC2Client:           ec2.NewFromConfig(cfg),
+		OrganizationsClient: organizations.NewFromConfig(cfg),
+		Region:              cfg.Region,
 	}, nil
 }
 
@@ -204,7 +221,217 @@ func (c *AWSCollector) Discover(
 		DurationMs:    completed.Sub(started).Milliseconds(),
 	})
 
+	// Organizations is optional for single-account discovery. Run it after
+	// STS and EC2 so optional discovery cannot consume their scan deadline.
+	c.discoverOrganizations(ctx, &inv)
+
 	return inv, nil
+}
+
+// discoverOrganizations records optional AWS Organizations discovery coverage.
+// It deliberately does not return an error: single-account discovery must remain
+// usable when Organizations is disabled or inaccessible.
+func (c *AWSCollector) discoverOrganizations(ctx context.Context, inv *Inventory) {
+	metadataStarted := time.Now().UTC()
+	if c.OrganizationsClient == nil {
+		completed := time.Now().UTC()
+		message := "AWS Organizations client is not configured; organization discovery was not performed"
+		inv.Coverage = append(inv.Coverage,
+			Coverage{Provider: ProviderAWS, Category: "organizations_metadata", Status: CoverageNotConfigured, Message: message, StartedAt: metadataStarted, CompletedAt: completed, DurationMs: completed.Sub(metadataStarted).Milliseconds()},
+			Coverage{Provider: ProviderAWS, Category: "organization_accounts", Status: CoverageNotConfigured, Message: message, StartedAt: metadataStarted, CompletedAt: completed, DurationMs: completed.Sub(metadataStarted).Milliseconds()},
+		)
+		return
+	}
+
+	output, err := c.OrganizationsClient.DescribeOrganization(ctx, &organizations.DescribeOrganizationInput{})
+	metadataCompleted := time.Now().UTC()
+	if err != nil {
+		status := classifyAWSError(err)
+		var apiError smithy.APIError
+		if errors.As(err, &apiError) && apiError.ErrorCode() == "AWSOrganizationsNotInUseException" {
+			status = CoverageNotConfigured
+		}
+		inv.Coverage = append(inv.Coverage, Coverage{
+			Provider: ProviderAWS, Category: "organizations_metadata", Status: status,
+			Message: err.Error(), StartedAt: metadataStarted, CompletedAt: metadataCompleted,
+			DurationMs: metadataCompleted.Sub(metadataStarted).Milliseconds(),
+		})
+		accountsStatus := CoveragePartial
+		accountsMessage := "Account enumeration was not attempted because organization metadata could not be resolved"
+		if status == CoverageNotConfigured {
+			accountsStatus = CoverageNotConfigured
+			accountsMessage = "AWS Organizations is not enabled for this account; organization account enumeration is unavailable"
+		}
+		inv.Coverage = append(inv.Coverage, Coverage{
+			Provider: ProviderAWS, Category: "organization_accounts", Status: accountsStatus,
+			Message: accountsMessage, StartedAt: metadataStarted, CompletedAt: metadataCompleted,
+			DurationMs: metadataCompleted.Sub(metadataStarted).Milliseconds(),
+		})
+		return
+	}
+
+	if output == nil || output.Organization == nil {
+		completed := time.Now().UTC()
+		message := "DescribeOrganization returned no organization metadata"
+		inv.Coverage = append(inv.Coverage,
+			Coverage{Provider: ProviderAWS, Category: "organizations_metadata", Status: CoverageError, Message: message, StartedAt: metadataStarted, CompletedAt: completed, DurationMs: completed.Sub(metadataStarted).Milliseconds()},
+			Coverage{Provider: ProviderAWS, Category: "organization_accounts", Status: CoveragePartial, Message: "Account enumeration was not attempted because organization metadata was empty", StartedAt: metadataStarted, CompletedAt: completed, DurationMs: completed.Sub(metadataStarted).Milliseconds()},
+		)
+		return
+	}
+
+	organization := output.Organization
+	organizationID := aws.ToString(organization.Id)
+	if strings.TrimSpace(organizationID) == "" {
+		completed := time.Now().UTC()
+		message := "DescribeOrganization returned metadata without an organization ID"
+		inv.Coverage = append(inv.Coverage,
+			Coverage{Provider: ProviderAWS, Category: "organizations_metadata", Status: CoverageError, Message: message, StartedAt: metadataStarted, CompletedAt: completed, DurationMs: completed.Sub(metadataStarted).Milliseconds()},
+			Coverage{Provider: ProviderAWS, Category: "organization_accounts", Status: CoveragePartial, Message: "Account enumeration was not attempted because the organization ID was unresolved", StartedAt: metadataStarted, CompletedAt: completed, DurationMs: completed.Sub(metadataStarted).Milliseconds()},
+		)
+		return
+	}
+
+	inv.Resources = append(inv.Resources, Resource{
+		ID: organizationID, Name: organizationID, Type: "aws.organizations.organization",
+		Provider: ProviderAWS,
+		Properties: map[string]any{
+			"organization_id":        organizationID,
+			"arn":                    aws.ToString(organization.Arn),
+			"feature_set":            string(organization.FeatureSet),
+			"management_account_id":  aws.ToString(organization.MasterAccountId),
+			"management_account_arn": aws.ToString(organization.MasterAccountArn),
+		},
+	})
+	inv.Coverage = append(inv.Coverage, Coverage{
+		Provider: ProviderAWS, Category: "organizations_metadata", Status: CoverageCompleted,
+		ResourceCount: 1, StartedAt: metadataStarted, CompletedAt: metadataCompleted,
+		DurationMs: metadataCompleted.Sub(metadataStarted).Milliseconds(),
+	})
+
+	accountsStarted := time.Now().UTC()
+	var nextToken *string
+	accountCount := int64(0)
+	malformedAccounts := int64(0)
+	duplicateAccounts := int64(0)
+	seenAccountIDs := make(map[string]struct{})
+
+	seenTokens := make(map[string]struct{})
+	for {
+		if nextToken != nil {
+			token := strings.TrimSpace(*nextToken)
+			if token != "" {
+				if _, exists := seenTokens[token]; exists {
+					completed := time.Now().UTC()
+					inv.Coverage = append(inv.Coverage, Coverage{
+						Provider: ProviderAWS, Category: "organization_accounts",
+						Status: CoveragePartial, ResourceCount: accountCount,
+						Message:   "ListAccounts returned a repeated pagination token; account enumeration stopped to prevent an infinite loop",
+						StartedAt: accountsStarted, CompletedAt: completed,
+						DurationMs: completed.Sub(accountsStarted).Milliseconds(),
+					})
+					return
+				}
+				seenTokens[token] = struct{}{}
+			}
+		}
+		page, listErr := c.OrganizationsClient.ListAccounts(ctx, &organizations.ListAccountsInput{
+			NextToken: nextToken,
+		})
+		if listErr != nil {
+			completed := time.Now().UTC()
+			status := classifyAWSError(listErr)
+			message := listErr.Error()
+			if errors.Is(listErr, context.DeadlineExceeded) {
+				status = CoveragePartial
+				message = "Organization account enumeration stopped because the scan deadline expired: " + listErr.Error()
+			} else if errors.Is(listErr, context.Canceled) {
+				status = CoveragePartial
+				message = "Organization account enumeration was canceled before completion: " + listErr.Error()
+			}
+			inv.Coverage = append(inv.Coverage, Coverage{
+				Provider: ProviderAWS, Category: "organization_accounts",
+				Status: status, ResourceCount: accountCount,
+				Message: message, StartedAt: accountsStarted, CompletedAt: completed,
+				DurationMs: completed.Sub(accountsStarted).Milliseconds(),
+			})
+			return
+		}
+		if page == nil {
+			completed := time.Now().UTC()
+			inv.Coverage = append(inv.Coverage, Coverage{
+				Provider: ProviderAWS, Category: "organization_accounts", Status: CoverageError,
+				ResourceCount: accountCount, Message: "ListAccounts returned an empty response",
+				StartedAt: accountsStarted, CompletedAt: completed,
+				DurationMs: completed.Sub(accountsStarted).Milliseconds(),
+			})
+			return
+		}
+
+		for _, account := range page.Accounts {
+			accountID := strings.TrimSpace(aws.ToString(account.Id))
+			if accountID == "" {
+				malformedAccounts++
+				continue
+			}
+			if _, exists := seenAccountIDs[accountID]; exists {
+				duplicateAccounts++
+				continue
+			}
+			seenAccountIDs[accountID] = struct{}{}
+			state := string(account.State)
+			joinedTimestamp := ""
+			if account.JoinedTimestamp != nil {
+				joinedTimestamp = account.JoinedTimestamp.UTC().Format(time.RFC3339)
+			}
+			labels := map[string]string{}
+			if state != "" {
+				labels["state"] = state
+			}
+			inv.Resources = append(inv.Resources, Resource{
+				ID: accountID, Name: aws.ToString(account.Name),
+				Type: "aws.organizations.account", Provider: ProviderAWS,
+				Labels: labels,
+				Properties: map[string]any{
+					"account_id":       accountID,
+					"arn":              aws.ToString(account.Arn),
+					"state":            state,
+					"joined_method":    string(account.JoinedMethod),
+					"joined_timestamp": joinedTimestamp,
+					"paths":            account.Paths,
+				},
+			})
+			accountCount++
+		}
+
+		nextToken = page.NextToken
+		if nextToken == nil || strings.TrimSpace(*nextToken) == "" {
+			break
+		}
+	}
+
+	completed := time.Now().UTC()
+	status := CoverageCompleted
+	message := ""
+	if accountCount == 0 {
+		status = CoverageNoData
+	}
+	var coverageMessages []string
+	if malformedAccounts > 0 {
+		status = CoveragePartial
+		coverageMessages = append(coverageMessages, fmt.Sprintf("%d organization account record(s) were skipped because they did not include an account ID", malformedAccounts))
+	}
+	if duplicateAccounts > 0 {
+		status = CoveragePartial
+		coverageMessages = append(coverageMessages, fmt.Sprintf("%d duplicate organization account record(s) were skipped", duplicateAccounts))
+	}
+	message = strings.Join(coverageMessages, "; ")
+	inv.Coverage = append(inv.Coverage, Coverage{
+		Provider: ProviderAWS, Category: "organization_accounts", Status: status,
+		ResourceCount: accountCount, Message: message,
+		StartedAt: accountsStarted, CompletedAt: completed,
+		DurationMs: completed.Sub(accountsStarted).Milliseconds(),
+	})
 }
 
 // awsInstanceResource converts an AWS EC2 instance into a normalized resource.
