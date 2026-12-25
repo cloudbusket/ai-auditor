@@ -109,7 +109,7 @@ security checks and combine their findings into one audit report.`,
 					awsComputeOptimizerAssessor = computeOptimizerAssessor
 				}
 
-				iamAssessor, err := cloud.NewAWSIAMCollector(ctx)
+				iamAssessor, err := cloud.NewAWSIAMCollector(ctx, scanAWSRegion)
 				if err != nil {
 					awsIAMAssessor = awsIAMInitErrorAssessor{err: err}
 				} else {

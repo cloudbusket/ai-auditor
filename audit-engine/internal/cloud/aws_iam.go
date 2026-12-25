@@ -142,11 +142,17 @@ type AWSIAMPermissionsBoundary struct {
 }
 
 // NewAWSIAMCollector creates a collector using the AWS default credential chain.
-func NewAWSIAMCollector(ctx context.Context) (*AWSIAMCollector, error) {
-	cfg, err := awsconfig.LoadDefaultConfig(ctx)
+func NewAWSIAMCollector(ctx context.Context, region string) (*AWSIAMCollector, error) {
+	region = strings.TrimSpace(region)
+	if region == "" {
+		return nil, fmt.Errorf("AWS region is required for IAM assessment")
+	}
+
+	cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
 	if err != nil {
 		return nil, fmt.Errorf("load AWS configuration for IAM: %w", err)
 	}
+
 	return &AWSIAMCollector{
 		Client:    iam.NewFromConfig(cfg),
 		STSClient: sts.NewFromConfig(cfg),
