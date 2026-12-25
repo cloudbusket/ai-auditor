@@ -61,6 +61,7 @@ security checks and combine their findings into one audit report.`,
 		var awsCostAssessor audit.AWSCostAssessor
 		var awsComputeOptimizerAssessor audit.AWSComputeOptimizerAssessor
 
+		var awsIAMAssessor audit.AWSIAMAssessor
 		selection, err := resolveCloudProvider(scanCloudProvider, scanCloudProject)
 		if err != nil {
 			return err
@@ -107,6 +108,13 @@ security checks and combine their findings into one audit report.`,
 				} else {
 					awsComputeOptimizerAssessor = computeOptimizerAssessor
 				}
+
+				iamAssessor, err := cloud.NewAWSIAMCollector(ctx)
+				if err != nil {
+					awsIAMAssessor = awsIAMInitErrorAssessor{err: err}
+				} else {
+					awsIAMAssessor = iamAssessor
+				}
 			}
 		}
 
@@ -116,6 +124,7 @@ security checks and combine their findings into one audit report.`,
 			CloudCollector:              cloudCollector,
 			AWSCostAssessor:             awsCostAssessor,
 			AWSComputeOptimizerAssessor: awsComputeOptimizerAssessor,
+			AWSIAMAssessor:              awsIAMAssessor,
 			CloudConfig: cloud.Config{
 				ProjectID: selection.projectID,
 			},

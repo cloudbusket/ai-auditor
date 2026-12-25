@@ -65,6 +65,22 @@ type testAWSComputeOptimizerAssessor struct {
 	calls      int
 }
 
+type testAWSIAMAssessor struct {
+	assessment *cloud.AWSIAMAssessment
+	err        error
+	accountID  string
+	calls      int
+}
+
+func (a *testAWSIAMAssessor) Assess(
+	_ context.Context,
+	accountID string,
+) (*cloud.AWSIAMAssessment, error) {
+	a.calls++
+	a.accountID = accountID
+	return a.assessment, a.err
+}
+
 func (a *testAWSComputeOptimizerAssessor) Assess(
 	_ context.Context,
 	accountID string,
@@ -1056,5 +1072,178 @@ func TestRunAWSCloudDiscoveryCoverageGapSuppressesFinding(t *testing.T) {
 
 	if !strings.Contains(module.Message, "coverage gaps") {
 		t.Errorf("expected coverage gap message, got %q", module.Message)
+	}
+}
+
+func TestRunAWSIAMAssessmentSuccess(t *testing.T) {
+	collector := &testCloudCollector{
+		inventory: cloud.Inventory{
+			Provider:  cloud.ProviderAWS,
+			AccountID: "123456789012",
+		},
+	}
+	assessor := &testAWSIAMAssessor{
+		assessment: &cloud.AWSIAMAssessment{
+			Provider:  cloud.ProviderAWS,
+			AccountID: "123456789012",
+			Status:    cloud.CoverageCompleted,
+			IdentityCoverage: cloud.Coverage{
+				Provider: cloud.ProviderAWS, Category: "iam_account_identity",
+				Status: cloud.CoverageCompleted, ResourceCount: 1,
+			},
+			AuthorizationCoverage: cloud.Coverage{
+				Provider: cloud.ProviderAWS, Category: "iam_authorization_details",
+				Status: cloud.CoverageCompleted, ResourceCount: 2,
+			},
+			SummaryCoverage: cloud.Coverage{
+				Provider: cloud.ProviderAWS, Category: "iam_account_summary",
+				Status: cloud.CoverageCompleted, ResourceCount: 3,
+			},
+		},
+	}
+
+	report := Run(context.Background(), &testAppSecScanner{}, Config{
+		TargetPath:     ".",
+		CloudCollector: collector,
+		AWSIAMAssessor: assessor,
+	})
+
+	if assessor.calls != 1 || assessor.accountID != "123456789012" {
+		t.Fatalf("unexpected IAM assessor invocation: calls=%d account=%q",
+			assessor.calls, assessor.accountID)
+	}
+	if report.AWSIAMAssessment == nil {
+		t.Fatal("expected AWS IAM assessment in report")
+	}
+	if len(report.Coverage) != 3 {
+		t.Fatalf("expected three IAM coverage records, got %d", len(report.Coverage))
+	}
+	for _, category := range []string{
+		"iam_account_identity",
+		"iam_authorization_details",
+		"iam_account_summary",
+	} {
+		found := false
+		for _, coverage := range report.Coverage {
+			if coverage.Category == category && coverage.Status == checks.CoverageCompleted {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("missing completed coverage for %s", category)
+		}
+	}
+	if module := findModule(t, report, "aws_iam"); module.Status != checks.ModuleCompleted {
+		t.Errorf("expected completed IAM module, got %q: %s", module.Status, module.Message)
+	}
+}
+
+func TestRunAWSIAMAssessmentPreservesPartialCoverage(t *testing.T) {
+	collector := &testCloudCollector{
+		inventory: cloud.Inventory{
+			Provider:  cloud.ProviderAWS,
+			AccountID: "123456789012",
+		},
+	}
+	assessor := &testAWSIAMAssessor{
+		assessment: &cloud.AWSIAMAssessment{
+			Provider:  cloud.ProviderAWS,
+			AccountID: "123456789012",
+			Status:    cloud.CoveragePartial,
+			IdentityCoverage: cloud.Coverage{
+				Provider: cloud.ProviderAWS, Category: "iam_account_identity",
+				Status: cloud.CoverageCompleted, ResourceCount: 1,
+			},
+			AuthorizationCoverage: cloud.Coverage{
+				Provider: cloud.ProviderAWS, Category: "iam_authorization_details",
+				Status: cloud.CoveragePartial, ResourceCount: 2,
+				Message: "A later authorization page could not be retrieved.",
+			},
+			SummaryCoverage: cloud.Coverage{
+				Provider: cloud.ProviderAWS, Category: "iam_account_summary",
+				Status: cloud.CoverageCompleted,
+			},
+			Users: []cloud.AWSIAMUser{{UserName: "evidence-user"}},
+		},
+	}
+
+	report := Run(context.Background(), &testAppSecScanner{}, Config{
+		TargetPath:     ".",
+		CloudCollector: collector,
+		AWSIAMAssessor: assessor,
+	})
+
+	if report.AWSIAMAssessment == nil || len(report.AWSIAMAssessment.Users) != 1 {
+		t.Fatal("expected partial IAM identity evidence to be preserved")
+	}
+	if report.AWSIAMAssessment.AuthorizationCoverage.Status != cloud.CoveragePartial {
+		t.Fatalf("expected partial authorization status, got %q",
+			report.AWSIAMAssessment.AuthorizationCoverage.Status)
+	}
+	found := false
+	for _, coverage := range report.Coverage {
+		if coverage.Category == "iam_authorization_details" {
+			found = coverage.Status == checks.CoveragePartial &&
+				strings.Contains(coverage.Message, "later authorization page")
+		}
+	}
+	if !found {
+		t.Error("expected partial authorization coverage and its explanation in report")
+	}
+	if module := findModule(t, report, "aws_iam"); module.Status != checks.ModuleCompleted {
+		t.Errorf("partial assessment should remain completed with a coverage gap, got %q",
+			module.Status)
+	}
+}
+
+func TestRunAWSIAMAssessmentNilResult(t *testing.T) {
+	collector := &testCloudCollector{
+		inventory: cloud.Inventory{
+			Provider:  cloud.ProviderAWS,
+			AccountID: "123456789012",
+		},
+	}
+	assessor := &testAWSIAMAssessor{}
+
+	report := Run(context.Background(), &testAppSecScanner{}, Config{
+		TargetPath:     ".",
+		CloudCollector: collector,
+		AWSIAMAssessor: assessor,
+	})
+
+	if report.AWSIAMAssessment == nil {
+		t.Fatal("expected synthesized IAM error assessment")
+	}
+	if len(report.Coverage) != 3 {
+		t.Fatalf("expected three IAM coverage records, got %d", len(report.Coverage))
+	}
+	for _, coverage := range report.Coverage {
+		if coverage.Status != checks.CoverageError {
+			t.Errorf("expected error coverage for %s, got %q", coverage.Category, coverage.Status)
+		}
+	}
+	if module := findModule(t, report, "aws_iam"); module.Status != checks.ModuleFailed {
+		t.Errorf("expected failed IAM module for nil result, got %q", module.Status)
+	}
+}
+
+func TestRunAWSIAMAssessorNotCalledForGCP(t *testing.T) {
+	collector := &testCloudCollector{
+		inventory: cloud.Inventory{
+			Provider:  cloud.ProviderGCP,
+			AccountID: "gcp-project",
+		},
+	}
+	assessor := &testAWSIAMAssessor{}
+
+	_ = Run(context.Background(), &testAppSecScanner{}, Config{
+		TargetPath:     ".",
+		CloudCollector: collector,
+		AWSIAMAssessor: assessor,
+	})
+
+	if assessor.calls != 0 {
+		t.Errorf("AWS IAM assessor must not run for GCP, got %d calls", assessor.calls)
 	}
 }

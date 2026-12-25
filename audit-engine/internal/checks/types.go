@@ -100,6 +100,7 @@ type Report struct {
 	CloudInventory                *cloud.Inventory                     `json:"cloud_inventory,omitempty"`
 	AWSCostAssessment             *cloud.AWSCostAssessment             `json:"aws_cost_assessment,omitempty"`
 	AWSComputeOptimizerAssessment *cloud.AWSComputeOptimizerAssessment `json:"aws_compute_optimizer_assessment,omitempty"`
+	AWSIAMAssessment              *cloud.AWSIAMAssessment              `json:"aws_iam_assessment,omitempty"`
 	Findings                      []Finding                            `json:"findings"`
 }
 

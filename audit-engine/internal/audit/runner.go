@@ -20,6 +20,11 @@ type AWSComputeOptimizerAssessor interface {
 	Assess(ctx context.Context, accountID string) (*cloud.AWSComputeOptimizerAssessment, error)
 }
 
+// AWSIAMAssessor retrieves AWS account identity and authorization evidence.
+type AWSIAMAssessor interface {
+	Assess(ctx context.Context, accountID string) (*cloud.AWSIAMAssessment, error)
+}
+
 // Config defines the settings for a consolidated audit.
 type Config struct {
 	TargetPath                  string
@@ -28,6 +33,7 @@ type Config struct {
 	CloudConfig                 cloud.Config
 	AWSCostAssessor             AWSCostAssessor
 	AWSComputeOptimizerAssessor AWSComputeOptimizerAssessor
+	AWSIAMAssessor              AWSIAMAssessor
 }
 
 // Run executes infrastructure, optional application security,
@@ -101,6 +107,11 @@ func Run(
 		report.CloudInventory.Provider == cloud.ProviderAWS &&
 		config.AWSComputeOptimizerAssessor != nil {
 		runAWSComputeOptimizerAssessment(ctx, &report, config)
+	}
+	if report.CloudInventory != nil &&
+		report.CloudInventory.Provider == cloud.ProviderAWS &&
+		config.AWSIAMAssessor != nil {
+		runAWSIAMAssessment(ctx, &report, config)
 	}
 
 	return report
@@ -326,6 +337,141 @@ func runAWSComputeOptimizerAssessment(
 		CompletedAt: completed,
 		DurationMs:  completed.Sub(started).Milliseconds(),
 	})
+}
+
+func runAWSIAMAssessment(
+	ctx context.Context,
+	report *checks.Report,
+	config Config,
+) {
+	started := time.Now().UTC()
+	accountID := report.CloudInventory.AccountID
+
+	assessment := &cloud.AWSIAMAssessment{
+		Provider:        cloud.ProviderAWS,
+		AccountID:       accountID,
+		Status:          cloud.CoverageError,
+		Users:           []cloud.AWSIAMUser{},
+		Groups:          []cloud.AWSIAMGroup{},
+		Roles:           []cloud.AWSIAMRole{},
+		ManagedPolicies: []cloud.AWSIAMManagedPolicy{},
+	}
+
+	var err error
+	if accountID == "" {
+		err = fmt.Errorf("AWS account ID is unavailable; IAM assessment was not run")
+	} else {
+		assessment, err = config.AWSIAMAssessor.Assess(ctx, accountID)
+		if assessment == nil {
+			if err == nil {
+				err = fmt.Errorf("AWS IAM assessor returned a nil assessment")
+			}
+			assessment = &cloud.AWSIAMAssessment{
+				Provider:        cloud.ProviderAWS,
+				AccountID:       accountID,
+				Status:          cloud.CoverageError,
+				Users:           []cloud.AWSIAMUser{},
+				Groups:          []cloud.AWSIAMGroup{},
+				Roles:           []cloud.AWSIAMRole{},
+				ManagedPolicies: []cloud.AWSIAMManagedPolicy{},
+			}
+		}
+	}
+
+	completed := time.Now().UTC()
+	if assessment.Provider == "" {
+		assessment.Provider = cloud.ProviderAWS
+	}
+	if assessment.AccountID == "" {
+		assessment.AccountID = accountID
+	}
+
+	addCoverage := func(source *cloud.Coverage, category string) {
+		if source.Provider == "" {
+			source.Provider = cloud.ProviderAWS
+		}
+		if source.Category == "" {
+			source.Category = category
+		}
+		if source.Status == "" {
+			source.Status = cloud.CoverageError
+		}
+		if source.StartedAt.IsZero() {
+			source.StartedAt = started
+		}
+		if source.CompletedAt.IsZero() {
+			source.CompletedAt = completed
+		}
+		if source.DurationMs == 0 {
+			source.DurationMs = completed.Sub(started).Milliseconds()
+		}
+		if err != nil && source.Message == "" {
+			source.Message = err.Error()
+		}
+
+		report.AddCoverage(checks.Coverage{
+			Provider:      string(source.Provider),
+			Category:      source.Category,
+			Status:        checks.CoverageStatus(source.Status),
+			ResourceCount: source.ResourceCount,
+			Message:       source.Message,
+			StartedAt:     source.StartedAt,
+			CompletedAt:   source.CompletedAt,
+			DurationMs:    source.DurationMs,
+		})
+	}
+
+	if accountID == "" {
+		message := err.Error()
+		assessment.Status = cloud.CoverageError
+		assessment.IdentityCoverage = cloud.Coverage{
+			Provider: cloud.ProviderAWS, Category: "iam_account_identity",
+			Status: cloud.CoverageError, Message: message,
+		}
+		assessment.AuthorizationCoverage = cloud.Coverage{
+			Provider: cloud.ProviderAWS, Category: "iam_authorization_details",
+			Status: cloud.CoverageError, Message: message,
+		}
+		assessment.SummaryCoverage = cloud.Coverage{
+			Provider: cloud.ProviderAWS, Category: "iam_account_summary",
+			Status: cloud.CoverageError, Message: message,
+		}
+	}
+
+	addCoverage(&assessment.IdentityCoverage, "iam_account_identity")
+	addCoverage(&assessment.AuthorizationCoverage, "iam_authorization_details")
+	addCoverage(&assessment.SummaryCoverage, "iam_account_summary")
+
+	report.AWSIAMAssessment = assessment
+
+	moduleStatus := checks.ModuleCompleted
+	moduleMessage := "AWS IAM assessment completed."
+	switch {
+	case err != nil || assessment.Status == cloud.CoverageError ||
+		assessment.Status == cloud.CoveragePermissionDenied:
+		moduleStatus = checks.ModuleFailed
+		moduleMessage = "AWS IAM assessment could not be fully completed: " + errMessage(err, assessment.Status)
+	case assessment.Status == cloud.CoveragePartial:
+		moduleMessage = "AWS IAM assessment completed with partial identity or authorization coverage."
+	case assessment.Status != cloud.CoverageCompleted:
+		moduleMessage = "AWS IAM assessment completed with coverage status: " + string(assessment.Status) + "."
+	}
+
+	report.AddModule(checks.ModuleResult{
+		Name:        "aws_iam",
+		Status:      moduleStatus,
+		Message:     moduleMessage,
+		StartedAt:   started,
+		CompletedAt: completed,
+		DurationMs:  completed.Sub(started).Milliseconds(),
+	})
+}
+
+func errMessage(err error, status cloud.CoverageStatus) string {
+	if err != nil {
+		return err.Error()
+	}
+	return string(status)
 }
 
 func runCloudDiscovery(
