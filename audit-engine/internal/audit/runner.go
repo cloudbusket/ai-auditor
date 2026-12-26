@@ -34,6 +34,7 @@ type Config struct {
 	AWSCostAssessor             AWSCostAssessor
 	AWSComputeOptimizerAssessor AWSComputeOptimizerAssessor
 	AWSIAMAssessor              AWSIAMAssessor
+	CloudOnly                   bool
 }
 
 // Run executes infrastructure, optional application security,
@@ -46,49 +47,51 @@ func Run(
 ) checks.Report {
 	report := checks.NewReport()
 
-	// Infrastructure assessment: host, Docker and Kubernetes.
-	infrastructureStarted := time.Now().UTC()
-	infrastructureReport := checks.RunHostChecks()
-	infrastructureCompleted := time.Now().UTC()
+	if !config.CloudOnly {
+		// Infrastructure assessment: host, Docker and Kubernetes.
+		infrastructureStarted := time.Now().UTC()
+		infrastructureReport := checks.RunHostChecks()
+		infrastructureCompleted := time.Now().UTC()
 
-	infrastructureStatus := checks.ModuleCompleted
-	infrastructureMessage := "Host, Docker and Kubernetes checks were executed."
+		infrastructureStatus := checks.ModuleCompleted
+		infrastructureMessage := "Host, Docker and Kubernetes checks were executed."
 
-	for _, finding := range infrastructureReport.Findings {
-		report.Add(finding)
+		for _, finding := range infrastructureReport.Findings {
+			report.Add(finding)
 
-		if finding.Status == checks.StatusError {
-			infrastructureStatus = checks.ModuleFailed
-			infrastructureMessage = "Infrastructure assessment encountered an error."
+			if finding.Status == checks.StatusError {
+				infrastructureStatus = checks.ModuleFailed
+				infrastructureMessage = "Infrastructure assessment encountered an error."
+			}
 		}
-	}
 
-	report.AddModule(checks.ModuleResult{
-		Name:        "infrastructure",
-		Status:      infrastructureStatus,
-		Message:     infrastructureMessage,
-		StartedAt:   infrastructureStarted,
-		CompletedAt: infrastructureCompleted,
-		DurationMs:  infrastructureCompleted.Sub(infrastructureStarted).Milliseconds(),
-	})
+		report.AddModule(checks.ModuleResult{
+			Name:        "infrastructure",
+			Status:      infrastructureStatus,
+			Message:     infrastructureMessage,
+			StartedAt:   infrastructureStarted,
+			CompletedAt: infrastructureCompleted,
+			DurationMs:  infrastructureCompleted.Sub(infrastructureStarted).Milliseconds(),
+		})
 
-	// Optional application security assessment.
-	appsecReport := checks.RunAppSecChecks(
-		ctx,
-		scanner,
-		appsec.ScannerConfig{
-			TargetPath: config.TargetPath,
-			Timeout:    config.Timeout,
-		},
-	)
+		// Optional application security assessment.
+		appsecReport := checks.RunAppSecChecks(
+			ctx,
+			scanner,
+			appsec.ScannerConfig{
+				TargetPath: config.TargetPath,
+				Timeout:    config.Timeout,
+			},
+		)
 
-	// The AppSec check owns its module status and timing.
-	for _, module := range appsecReport.Modules {
-		report.AddModule(module)
-	}
+		// The AppSec check owns its module status and timing.
+		for _, module := range appsecReport.Modules {
+			report.AddModule(module)
+		}
 
-	for _, finding := range appsecReport.Findings {
-		report.Add(finding)
+		for _, finding := range appsecReport.Findings {
+			report.Add(finding)
+		}
 	}
 
 	// Optional cloud discovery. It runs only when a project ID
@@ -436,13 +439,24 @@ func runAWSIAMAssessment(
 			Provider: cloud.ProviderAWS, Category: "iam_account_summary",
 			Status: cloud.CoverageError, Message: message,
 		}
+		assessment.CredentialReportCoverage = cloud.Coverage{
+			Provider: cloud.ProviderAWS, Category: "iam_credential_report",
+			Status: cloud.CoverageError, Message: message,
+		}
+		assessment.PasswordPolicyCoverage = cloud.Coverage{
+			Provider: cloud.ProviderAWS, Category: "iam_password_policy",
+			Status: cloud.CoverageError, Message: message,
+		}
 	}
 
 	addCoverage(&assessment.IdentityCoverage, "iam_account_identity")
 	addCoverage(&assessment.AuthorizationCoverage, "iam_authorization_details")
 	addCoverage(&assessment.SummaryCoverage, "iam_account_summary")
+	addCoverage(&assessment.CredentialReportCoverage, "iam_credential_report")
+	addCoverage(&assessment.PasswordPolicyCoverage, "iam_password_policy")
 
 	report.AWSIAMAssessment = assessment
+	checks.RunAWSIAMChecks(report, assessment)
 
 	moduleStatus := checks.ModuleCompleted
 	moduleMessage := "AWS IAM assessment completed."

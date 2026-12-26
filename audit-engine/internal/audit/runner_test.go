@@ -5,19 +5,24 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/appsec"
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/checks"
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/cloud"
 )
 
-type testAppSecScanner struct{}
+type testAppSecScanner struct {
+	availableCalls int
+	scanCalls      int
+}
 
 func (s *testAppSecScanner) Name() string {
 	return "test"
 }
 
 func (s *testAppSecScanner) Available(context.Context) bool {
+	s.availableCalls++
 	return false
 }
 
@@ -25,6 +30,7 @@ func (s *testAppSecScanner) Scan(
 	context.Context,
 	appsec.ScannerConfig,
 ) (appsec.ScanResult, error) {
+	s.scanCalls++
 	return appsec.ScanResult{}, nil
 }
 
@@ -123,6 +129,40 @@ func TestRunWithoutCloudConfiguration(t *testing.T) {
 	for _, module := range report.Modules {
 		if module.Name == "cloud_discovery" {
 			t.Fatal("cloud discovery module should not run without configuration")
+		}
+	}
+}
+
+func TestRunCloudOnlySkipsInfrastructureAndAppSec(t *testing.T) {
+	scanner := &testAppSecScanner{}
+	collector := &testCloudCollector{
+		inventory: cloud.Inventory{
+			Provider:  cloud.ProviderAWS,
+			AccountID: "123456789012",
+		},
+	}
+
+	report := Run(context.Background(), scanner, Config{
+		CloudOnly:      true,
+		CloudCollector: collector,
+	})
+
+	if collector.calls != 1 {
+		t.Fatalf("expected one cloud discovery call, got %d", collector.calls)
+	}
+	if scanner.availableCalls != 0 || scanner.scanCalls != 0 {
+		t.Fatalf("AppSec scanner should not run: Available=%d Scan=%d",
+			scanner.availableCalls, scanner.scanCalls)
+	}
+	if report.CloudInventory == nil {
+		t.Fatal("expected cloud inventory in cloud-only mode")
+	}
+	if report.CloudInventory.Provider != cloud.ProviderAWS {
+		t.Fatalf("expected AWS inventory, got %q", report.CloudInventory.Provider)
+	}
+	for _, module := range report.Modules {
+		if module.Name == "infrastructure" || module.Name == "appsec" {
+			t.Fatalf("module %q should not run in cloud-only mode", module.Name)
 		}
 	}
 }
@@ -1076,6 +1116,7 @@ func TestRunAWSCloudDiscoveryCoverageGapSuppressesFinding(t *testing.T) {
 }
 
 func TestRunAWSIAMAssessmentSuccess(t *testing.T) {
+	generatedAt := time.Now().UTC()
 	collector := &testCloudCollector{
 		inventory: cloud.Inventory{
 			Provider:  cloud.ProviderAWS,
@@ -1099,6 +1140,29 @@ func TestRunAWSIAMAssessmentSuccess(t *testing.T) {
 				Provider: cloud.ProviderAWS, Category: "iam_account_summary",
 				Status: cloud.CoverageCompleted, ResourceCount: 3,
 			},
+			CredentialReportCoverage: cloud.Coverage{
+				Provider: cloud.ProviderAWS, Category: "iam_credential_report",
+				Status: cloud.CoverageCompleted, ResourceCount: 1,
+			},
+			CredentialReport: &cloud.AWSIAMCredentialReport{
+				GeneratedAt: &generatedAt,
+				Freshness: cloud.AWSIAMEvidenceFreshness{
+					Status:      cloud.AWSIAMEvidenceFreshnessFresh,
+					EvaluatedAt: generatedAt,
+				},
+				Users: []cloud.AWSIAMCredentialIdentity{{
+					UserName:         "<root_account>",
+					ARN:              "arn:aws:iam::123456789012:root",
+					MFAActive:        "false",
+					AccessKey1Active: "true",
+					AccessKey2Active: "false",
+				}},
+			},
+			PasswordPolicyCoverage: cloud.Coverage{
+				Provider: cloud.ProviderAWS, Category: "iam_password_policy",
+				Status:  cloud.CoverageNotConfigured,
+				Message: "No account password policy is configured.",
+			},
 		},
 	}
 
@@ -1115,23 +1179,43 @@ func TestRunAWSIAMAssessmentSuccess(t *testing.T) {
 	if report.AWSIAMAssessment == nil {
 		t.Fatal("expected AWS IAM assessment in report")
 	}
-	if len(report.Coverage) != 3 {
-		t.Fatalf("expected three IAM coverage records, got %d", len(report.Coverage))
+	foundIAMFindings := map[string]bool{}
+	for _, finding := range report.Findings {
+		if finding.ID == "AWS-IAM001" || finding.ID == "AWS-IAM002" {
+			foundIAMFindings[finding.ID] = true
+		}
 	}
-	for _, category := range []string{
-		"iam_account_identity",
-		"iam_authorization_details",
-		"iam_account_summary",
-	} {
+	if !foundIAMFindings["AWS-IAM001"] || !foundIAMFindings["AWS-IAM002"] {
+		t.Errorf("runner did not emit expected root IAM findings: %+v", report.Findings)
+	}
+	if len(report.Coverage) != 5 {
+		t.Fatalf("expected five IAM coverage records, got %d", len(report.Coverage))
+	}
+	expectedCoverage := map[string]checks.CoverageStatus{
+		"iam_account_identity":      checks.CoverageCompleted,
+		"iam_authorization_details": checks.CoverageCompleted,
+		"iam_account_summary":       checks.CoverageCompleted,
+		"iam_credential_report":     checks.CoverageCompleted,
+		"iam_password_policy":       checks.CoverageNotConfigured,
+	}
+	for category, expectedStatus := range expectedCoverage {
 		found := false
 		for _, coverage := range report.Coverage {
-			if coverage.Category == category && coverage.Status == checks.CoverageCompleted {
-				found = true
-				break
+			if coverage.Category != category {
+				continue
 			}
+			found = true
+			if coverage.Status != expectedStatus {
+				t.Errorf("%s status = %q, want %q", category, coverage.Status, expectedStatus)
+			}
+			if category == "iam_password_policy" &&
+				coverage.Message != "No account password policy is configured." {
+				t.Errorf("unexpected password-policy coverage message: %q", coverage.Message)
+			}
+			break
 		}
 		if !found {
-			t.Errorf("missing completed coverage for %s", category)
+			t.Errorf("missing coverage record for %s", category)
 		}
 	}
 	if module := findModule(t, report, "aws_iam"); module.Status != checks.ModuleCompleted {
@@ -1164,6 +1248,16 @@ func TestRunAWSIAMAssessmentPreservesPartialCoverage(t *testing.T) {
 				Provider: cloud.ProviderAWS, Category: "iam_account_summary",
 				Status: cloud.CoverageCompleted,
 			},
+			CredentialReportCoverage: cloud.Coverage{
+				Provider: cloud.ProviderAWS, Category: "iam_credential_report",
+				Status:  cloud.CoveragePartial,
+				Message: "Credential report evidence is incomplete.",
+			},
+			PasswordPolicyCoverage: cloud.Coverage{
+				Provider: cloud.ProviderAWS, Category: "iam_password_policy",
+				Status:  cloud.CoverageNotConfigured,
+				Message: "No account password policy is configured.",
+			},
 			Users: []cloud.AWSIAMUser{{UserName: "evidence-user"}},
 		},
 	}
@@ -1191,6 +1285,16 @@ func TestRunAWSIAMAssessmentPreservesPartialCoverage(t *testing.T) {
 	if !found {
 		t.Error("expected partial authorization coverage and its explanation in report")
 	}
+	credentialReportFound := false
+	for _, coverage := range report.Coverage {
+		if coverage.Category == "iam_credential_report" {
+			credentialReportFound = coverage.Status == checks.CoveragePartial &&
+				strings.Contains(coverage.Message, "Credential report evidence is incomplete.")
+		}
+	}
+	if !credentialReportFound {
+		t.Error("expected partial credential-report coverage and its explanation in report")
+	}
 	if module := findModule(t, report, "aws_iam"); module.Status != checks.ModuleCompleted {
 		t.Errorf("partial assessment should remain completed with a coverage gap, got %q",
 			module.Status)
@@ -1215,8 +1319,8 @@ func TestRunAWSIAMAssessmentNilResult(t *testing.T) {
 	if report.AWSIAMAssessment == nil {
 		t.Fatal("expected synthesized IAM error assessment")
 	}
-	if len(report.Coverage) != 3 {
-		t.Fatalf("expected three IAM coverage records, got %d", len(report.Coverage))
+	if len(report.Coverage) != 5 {
+		t.Fatalf("expected five IAM coverage records, got %d", len(report.Coverage))
 	}
 	for _, coverage := range report.Coverage {
 		if coverage.Status != checks.CoverageError {

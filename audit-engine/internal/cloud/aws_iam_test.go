@@ -16,12 +16,22 @@ import (
 )
 
 type mockAWSIAM struct {
-	authOutputs  []*iam.GetAccountAuthorizationDetailsOutput
-	authErrors   map[int]error
-	summary      *iam.GetAccountSummaryOutput
-	summaryErr   error
-	authInputs   []*iam.GetAccountAuthorizationDetailsInput
-	summaryCalls int
+	authOutputs               []*iam.GetAccountAuthorizationDetailsOutput
+	authErrors                map[int]error
+	summary                   *iam.GetAccountSummaryOutput
+	summaryErr                error
+	authInputs                []*iam.GetAccountAuthorizationDetailsInput
+	summaryCalls              int
+	credentialGenerateOutputs []*iam.GenerateCredentialReportOutput
+	credentialGenerate        *iam.GenerateCredentialReportOutput
+	credentialGenerateErr     error
+	credentialGenerateCalls   int
+	credentialReport          *iam.GetCredentialReportOutput
+	credentialReportErr       error
+	credentialReportCalls     int
+	passwordPolicy            *iam.GetAccountPasswordPolicyOutput
+	passwordPolicyErr         error
+	passwordPolicyCalls       int
 }
 
 func (m *mockAWSIAM) GetAccountAuthorizationDetails(
@@ -49,6 +59,47 @@ func (m *mockAWSIAM) GetAccountSummary(
 	return m.summary, m.summaryErr
 }
 
+func (m *mockAWSIAM) GenerateCredentialReport(
+	_ context.Context,
+	_ *iam.GenerateCredentialReportInput,
+	_ ...func(*iam.Options),
+) (*iam.GenerateCredentialReportOutput, error) {
+	m.credentialGenerateCalls++
+	if m.credentialGenerateErr != nil {
+		return nil, m.credentialGenerateErr
+	}
+	if len(m.credentialGenerateOutputs) > 0 {
+		index := m.credentialGenerateCalls - 1
+		if index >= len(m.credentialGenerateOutputs) {
+			index = len(m.credentialGenerateOutputs) - 1
+		}
+		return m.credentialGenerateOutputs[index], nil
+	}
+	return m.credentialGenerate, nil
+}
+
+func (m *mockAWSIAM) GetCredentialReport(
+	_ context.Context,
+	_ *iam.GetCredentialReportInput,
+	_ ...func(*iam.Options),
+) (*iam.GetCredentialReportOutput, error) {
+	m.credentialReportCalls++
+	if len(m.credentialGenerateOutputs) > 0 &&
+		m.credentialGenerateCalls < len(m.credentialGenerateOutputs) {
+		return nil, errors.New("credential report retrieved before generation completed")
+	}
+	return m.credentialReport, m.credentialReportErr
+}
+
+func (m *mockAWSIAM) GetAccountPasswordPolicy(
+	_ context.Context,
+	_ *iam.GetAccountPasswordPolicyInput,
+	_ ...func(*iam.Options),
+) (*iam.GetAccountPasswordPolicyOutput, error) {
+	m.passwordPolicyCalls++
+	return m.passwordPolicy, m.passwordPolicyErr
+}
+
 type mockAWSIAMSTS struct {
 	output *sts.GetCallerIdentityOutput
 	err    error
@@ -65,6 +116,25 @@ func (m *mockAWSIAMSTS) GetCallerIdentity(
 }
 
 func newAWSIAMTestCollector(client *mockAWSIAM, accountID string) *AWSIAMCollector {
+	if client.credentialGenerate == nil && client.credentialGenerateErr == nil {
+		client.credentialGenerate = &iam.GenerateCredentialReportOutput{
+			State: iamtypes.ReportStateTypeComplete,
+		}
+	}
+	if client.credentialReport == nil && client.credentialReportErr == nil {
+		header := "user,arn,user_creation_time,password_enabled,password_last_used,password_last_changed,password_next_rotation,mfa_active,access_key_1_active,access_key_1_last_rotated,access_key_1_last_used_date,access_key_1_last_used_region,access_key_1_last_used_service,access_key_2_active,access_key_2_last_rotated,access_key_2_last_used_date,access_key_2_last_used_region,access_key_2_last_used_service,cert_1_active,cert_2_active"
+		root := "<root_account>,arn:aws:iam::" + accountID + ":root,N/A,false,N/A,N/A,N/A,false,false,N/A,N/A,N/A,N/A,false,N/A,N/A,N/A,N/A,false,false"
+		generatedAt := time.Now().UTC()
+		client.credentialReport = &iam.GetCredentialReportOutput{
+			Content:       []byte(header + "\n" + root + "\n"),
+			GeneratedTime: &generatedAt,
+		}
+	}
+	if client.passwordPolicy == nil && client.passwordPolicyErr == nil {
+		client.passwordPolicy = &iam.GetAccountPasswordPolicyOutput{
+			PasswordPolicy: &iamtypes.PasswordPolicy{},
+		}
+	}
 	return &AWSIAMCollector{
 		Client: client,
 		STSClient: &mockAWSIAMSTS{
@@ -94,17 +164,19 @@ func TestAWSIAMAssessRejectsAccountIdentityMismatch(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "identity mismatch") {
 		t.Fatalf("expected account identity mismatch, got %v", err)
 	}
-	if stsMock.calls != 1 || len(mock.authInputs) != 0 || mock.summaryCalls != 0 {
-		t.Fatalf("unexpected calls: STS=%d authorization=%d summary=%d",
-			stsMock.calls, len(mock.authInputs), mock.summaryCalls)
+	if stsMock.calls != 1 || len(mock.authInputs) != 0 || mock.summaryCalls != 0 ||
+		mock.credentialGenerateCalls != 0 || mock.credentialReportCalls != 0 ||
+		mock.passwordPolicyCalls != 0 {
+		t.Fatalf("IAM APIs called despite identity mismatch: STS=%d authorization=%d summary=%d credential_generate=%d credential_report=%d password_policy=%d",
+			stsMock.calls, len(mock.authInputs), mock.summaryCalls,
+			mock.credentialGenerateCalls, mock.credentialReportCalls, mock.passwordPolicyCalls)
 	}
 	if result.IdentityCoverage.Status != CoverageError ||
 		result.AuthorizationCoverage.Status != CoverageError ||
-		result.SummaryCoverage.Status != CoverageError {
-		t.Fatalf("unexpected coverage after mismatch: identity=%q auth=%q summary=%q",
-			result.IdentityCoverage.Status,
-			result.AuthorizationCoverage.Status,
-			result.SummaryCoverage.Status)
+		result.SummaryCoverage.Status != CoverageError ||
+		result.CredentialReportCoverage.Status != CoverageError ||
+		result.PasswordPolicyCoverage.Status != CoverageError {
+		t.Fatal("all coverage records should report account identity mismatch")
 	}
 }
 
@@ -113,10 +185,11 @@ func TestAWSIAMAssessStopsWhenSTSIdentityCannotBeVerified(t *testing.T) {
 		name   string
 		output *sts.GetCallerIdentityOutput
 		err    error
+		want   CoverageStatus
 	}{
-		{name: "STS access denied", err: iamAccessDenied()},
-		{name: "nil response"},
-		{name: "missing account", output: &sts.GetCallerIdentityOutput{}},
+		{name: "STS access denied", err: iamAccessDenied(), want: CoveragePermissionDenied},
+		{name: "nil response", want: CoverageError},
+		{name: "missing account", output: &sts.GetCallerIdentityOutput{}, want: CoverageError},
 	}
 
 	for _, tt := range tests {
@@ -129,12 +202,24 @@ func TestAWSIAMAssessStopsWhenSTSIdentityCannotBeVerified(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected STS identity verification error")
 			}
-			if stsMock.calls != 1 || len(mock.authInputs) != 0 || mock.summaryCalls != 0 {
-				t.Fatalf("IAM APIs called despite failed STS verification: STS=%d authorization=%d summary=%d",
-					stsMock.calls, len(mock.authInputs), mock.summaryCalls)
+			if stsMock.calls != 1 || len(mock.authInputs) != 0 || mock.summaryCalls != 0 ||
+				mock.credentialGenerateCalls != 0 || mock.credentialReportCalls != 0 ||
+				mock.passwordPolicyCalls != 0 {
+				t.Fatalf("IAM APIs called despite failed STS verification: STS=%d authorization=%d summary=%d credential_generate=%d credential_report=%d password_policy=%d",
+					stsMock.calls, len(mock.authInputs), mock.summaryCalls,
+					mock.credentialGenerateCalls, mock.credentialReportCalls, mock.passwordPolicyCalls)
 			}
-			if result.IdentityCoverage.Status == CoverageCompleted {
-				t.Fatal("identity coverage must not be completed")
+			coverage := []CoverageStatus{
+				result.IdentityCoverage.Status,
+				result.AuthorizationCoverage.Status,
+				result.SummaryCoverage.Status,
+				result.CredentialReportCoverage.Status,
+				result.PasswordPolicyCoverage.Status,
+			}
+			for _, status := range coverage {
+				if status != tt.want {
+					t.Fatalf("coverage status = %s, want %s", status, tt.want)
+				}
 			}
 		})
 	}
@@ -322,12 +407,122 @@ func TestAWSIAMAssessBothEmptyReturnsNoData(t *testing.T) {
 	}
 	if result.AuthorizationCoverage.Status != CoverageNoData ||
 		result.SummaryCoverage.Status != CoverageNoData ||
-		result.Status != CoverageNoData {
-		t.Fatalf("unexpected statuses: overall=%q auth=%q summary=%q",
-			result.Status, result.AuthorizationCoverage.Status, result.SummaryCoverage.Status)
+		result.CredentialReportCoverage.Status != CoverageCompleted ||
+		result.PasswordPolicyCoverage.Status != CoverageCompleted ||
+		result.Status != CoverageCompleted {
+		t.Fatalf("unexpected statuses: overall=%q auth=%q summary=%q credential=%q password_policy=%q",
+			result.Status, result.AuthorizationCoverage.Status, result.SummaryCoverage.Status,
+			result.CredentialReportCoverage.Status, result.PasswordPolicyCoverage.Status)
 	}
 	if !result.AccountSummaryAvailable {
 		t.Fatal("an explicitly returned empty summary map should be available")
+	}
+}
+
+func TestAWSIAMAssessCredentialAndPasswordPolicyCoverageFailures(t *testing.T) {
+	tests := []struct {
+		name             string
+		credentialGenErr error
+		credentialGetErr error
+		passwordErr      error
+		wantCredential   CoverageStatus
+		wantPassword     CoverageStatus
+		wantOverall      CoverageStatus
+		wantReportCalls  int
+	}{
+		{
+			name:             "credential report generation denied",
+			credentialGenErr: iamAccessDenied(),
+			wantCredential:   CoveragePermissionDenied,
+			wantPassword:     CoverageCompleted,
+			wantOverall:      CoveragePartial,
+		},
+		{
+			name:             "credential report retrieval denied",
+			credentialGetErr: iamAccessDenied(),
+			wantCredential:   CoveragePermissionDenied,
+			wantPassword:     CoverageCompleted,
+			wantOverall:      CoveragePartial,
+			wantReportCalls:  1,
+		},
+		{
+			name:            "password policy access denied",
+			passwordErr:     iamAccessDenied(),
+			wantCredential:  CoverageCompleted,
+			wantPassword:    CoveragePermissionDenied,
+			wantOverall:     CoveragePartial,
+			wantReportCalls: 1,
+		},
+		{
+			name:             "credential report generic failure",
+			credentialGenErr: errors.New("credential report service unavailable"),
+			wantCredential:   CoverageError,
+			wantPassword:     CoverageCompleted,
+			wantOverall:      CoveragePartial,
+		},
+		{
+			name:            "password policy not configured",
+			passwordErr:     &iamtypes.NoSuchEntityException{},
+			wantCredential:  CoverageCompleted,
+			wantPassword:    CoverageNotConfigured,
+			wantOverall:     CoverageCompleted,
+			wantReportCalls: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := &mockAWSIAM{
+				authOutputs: []*iam.GetAccountAuthorizationDetailsOutput{{}},
+				summary: &iam.GetAccountSummaryOutput{
+					SummaryMap: map[string]int32{"Users": 1},
+				},
+				credentialGenerateErr: tt.credentialGenErr,
+				credentialReportErr:   tt.credentialGetErr,
+				passwordPolicyErr:     tt.passwordErr,
+			}
+
+			result, err := newAWSIAMTestCollector(mock, "123456789012").Assess(
+				context.Background(), "123456789012",
+			)
+			if err != nil {
+				t.Fatalf("Assess returned unexpected error: %v", err)
+			}
+
+			if result.AuthorizationCoverage.Status != CoverageNoData {
+				t.Errorf("authorization status = %s, want %s",
+					result.AuthorizationCoverage.Status, CoverageNoData)
+			}
+			if result.SummaryCoverage.Status != CoverageCompleted {
+				t.Errorf("summary status = %s, want %s",
+					result.SummaryCoverage.Status, CoverageCompleted)
+			}
+			if result.CredentialReportCoverage.Status != tt.wantCredential {
+				t.Errorf("credential report status = %s, want %s",
+					result.CredentialReportCoverage.Status, tt.wantCredential)
+			}
+			if result.PasswordPolicyCoverage.Status != tt.wantPassword {
+				t.Errorf("password policy status = %s, want %s",
+					result.PasswordPolicyCoverage.Status, tt.wantPassword)
+			}
+			if result.Status != tt.wantOverall {
+				t.Errorf("overall status = %s, want %s",
+					result.Status, tt.wantOverall)
+			}
+
+			if mock.credentialGenerateCalls != 1 {
+				t.Errorf("credential generation calls = %d, want 1",
+					mock.credentialGenerateCalls)
+			}
+			if mock.credentialReportCalls != tt.wantReportCalls {
+				t.Errorf("credential report retrieval calls = %d, want %d",
+					mock.credentialReportCalls, tt.wantReportCalls)
+			}
+			if mock.passwordPolicyCalls != 1 {
+				t.Errorf("password policy calls = %d, want 1",
+					mock.passwordPolicyCalls)
+			}
+		})
 	}
 }
 
@@ -380,7 +575,9 @@ func TestAWSIAMAssessValidationErrors(t *testing.T) {
 			}
 			if result.IdentityCoverage.Status != CoverageError ||
 				result.AuthorizationCoverage.Status != CoverageError ||
-				result.SummaryCoverage.Status != CoverageError {
+				result.SummaryCoverage.Status != CoverageError ||
+				result.CredentialReportCoverage.Status != CoverageError ||
+				result.PasswordPolicyCoverage.Status != CoverageError {
 				t.Fatal("all coverage records should report validation failure")
 			}
 		})
@@ -648,4 +845,230 @@ func TestAWSIAMAssessNormalizesIdentityAndPolicyEvidence(t *testing.T) {
 		policy.Versions[1].Document.Document == "" {
 		t.Fatalf("managed policy versions not preserved: %#v", policy.Versions)
 	}
+}
+
+func TestParseAWSIAMCredentialReportPreservesRootAndSentinelValues(t *testing.T) {
+	header := "user,arn,user_creation_time,password_enabled,password_last_used,password_last_changed,password_next_rotation,mfa_active,access_key_1_active,access_key_1_last_rotated,access_key_1_last_used_date,access_key_1_last_used_region,access_key_1_last_used_service,access_key_2_active,access_key_2_last_rotated,access_key_2_last_used_date,access_key_2_last_used_region,access_key_2_last_used_service,cert_1_active,cert_2_active"
+	root := "<root_account>,arn:aws:iam::123456789012:root,N/A,true,2026-12-01T00:00:00+00:00,N/A,N/A,true,false,N/A,N/A,N/A,N/A,false,N/A,N/A,N/A,N/A,false,false"
+	user := "alice,arn:aws:iam::123456789012:user/alice,2025-01-01T00:00:00+00:00,true,no_information,2025-01-01T00:00:00+00:00,N/A,false,true,2025-01-01T00:00:00+00:00,N/A,N/A,N/A,false,N/A,N/A,N/A,N/A,false,false"
+	generated := time.Date(2026, 12, 26, 4, 0, 0, 0, time.UTC)
+
+	report, err := parseAWSIAMCredentialReport([]byte(header+"\n"+root+"\n"+user+"\n"), &generated)
+	if err != nil {
+		t.Fatalf("parse credential report: %v", err)
+	}
+	if report.GeneratedAt == nil || !report.GeneratedAt.Equal(generated) {
+		t.Fatalf("generated timestamp not preserved: %#v", report.GeneratedAt)
+	}
+	if len(report.Users) != 2 {
+		t.Fatalf("expected root and IAM user rows, got %d", len(report.Users))
+	}
+	if report.Users[0].UserName != "<root_account>" || report.Users[0].MFAActive != "true" {
+		t.Fatalf("root account row not preserved: %#v", report.Users[0])
+	}
+	if report.Users[1].UserName != "alice" ||
+		report.Users[1].PasswordLastUsed != "no_information" ||
+		report.Users[1].PasswordNextRotation != "N/A" ||
+		report.Users[1].AccessKey1Active != "true" {
+		t.Fatalf("IAM user evidence or sentinel values changed: %#v", report.Users[1])
+	}
+}
+
+func TestParseAWSIAMCredentialReportSupportsReorderedColumns(t *testing.T) {
+	header := "mfa_active,user,arn,user_creation_time,password_enabled,password_last_used,password_last_changed,password_next_rotation,access_key_1_active,access_key_1_last_rotated,access_key_1_last_used_date,access_key_1_last_used_region,access_key_1_last_used_service,access_key_2_active,access_key_2_last_rotated,access_key_2_last_used_date,access_key_2_last_used_region,access_key_2_last_used_service,cert_1_active,cert_2_active"
+	row := "true,alice,arn:aws:iam::123456789012:user/alice,2025-01-01T00:00:00+00:00,true,N/A,N/A,N/A,true,N/A,N/A,N/A,N/A,false,N/A,N/A,N/A,N/A,false,false"
+
+	report, err := parseAWSIAMCredentialReport([]byte(header+"\n"+row+"\n"), nil)
+	if err != nil {
+		t.Fatalf("parse reordered report: %v", err)
+	}
+	if len(report.Users) != 1 || report.Users[0].UserName != "alice" ||
+		report.Users[0].MFAActive != "true" ||
+		report.Users[0].AccessKey1Active != "true" {
+		t.Fatalf("reordered columns parsed incorrectly: %#v", report.Users)
+	}
+}
+
+func TestParseAWSIAMCredentialReportRejectsInvalidCSV(t *testing.T) {
+	header := "user,arn,user_creation_time,password_enabled,password_last_used,password_last_changed,password_next_rotation,mfa_active,access_key_1_active,access_key_1_last_rotated,access_key_1_last_used_date,access_key_1_last_used_region,access_key_1_last_used_service,access_key_2_active,access_key_2_last_rotated,access_key_2_last_used_date,access_key_2_last_used_region,access_key_2_last_used_service,cert_1_active,cert_2_active"
+
+	tests := []struct {
+		name    string
+		content string
+	}{
+		{"empty", ""},
+		{"missing required column", "user,arn\nalice,arn"},
+		{"duplicate column", header + ",user\n"},
+		{"wrong row width", header + "\nalice,arn\n"},
+		{"empty username", header + "\n,arn,,,,,,,,,,,,,,,,,,\n"},
+		{"malformed CSV", header + "\n\"unterminated\n"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := parseAWSIAMCredentialReport([]byte(tt.content), nil); err == nil {
+				t.Fatal("expected parser error")
+			}
+		})
+	}
+}
+
+func TestAWSIAMCollectCredentialReportWaitsForCompletion(t *testing.T) {
+	client := &mockAWSIAM{
+		credentialGenerateOutputs: []*iam.GenerateCredentialReportOutput{
+			{State: iamtypes.ReportStateTypeStarted},
+			{State: iamtypes.ReportStateTypeInprogress},
+			{State: iamtypes.ReportStateTypeComplete},
+		},
+	}
+	collector := newAWSIAMTestCollector(client, "123456789012")
+
+	report, err := collector.collectCredentialReport(context.Background())
+	if err != nil {
+		t.Fatalf("collect credential report: %v", err)
+	}
+	if report == nil || len(report.Users) != 1 {
+		t.Fatalf("expected one credential identity, got %#v", report)
+	}
+	if client.credentialGenerateCalls != 3 {
+		t.Fatalf("expected 3 generation calls, got %d", client.credentialGenerateCalls)
+	}
+	if client.credentialReportCalls != 1 {
+		t.Fatalf("expected 1 report retrieval after completion, got %d", client.credentialReportCalls)
+	}
+}
+
+func TestAWSIAMCollectCredentialReportStopsBeforeGenerationWhenCancelled(t *testing.T) {
+	client := &mockAWSIAM{}
+	collector := newAWSIAMTestCollector(client, "123456789012")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := collector.collectCredentialReport(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context cancellation, got: %v", err)
+	}
+	if client.credentialGenerateCalls != 0 {
+		t.Fatalf("expected no generation calls, got %d", client.credentialGenerateCalls)
+	}
+	if client.credentialReportCalls != 0 {
+		t.Fatalf("expected no retrieval calls, got %d", client.credentialReportCalls)
+	}
+}
+
+func TestAWSIAMGetCredentialReportStopsBeforeRetrievalWhenCancelled(t *testing.T) {
+	client := &mockAWSIAM{}
+	collector := newAWSIAMTestCollector(client, "123456789012")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := collector.getCredentialReport(ctx, 1, 0)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context cancellation, got: %v", err)
+	}
+	if client.credentialReportCalls != 0 {
+		t.Fatalf("expected no retrieval calls, got %d", client.credentialReportCalls)
+	}
+}
+
+func TestAWSIAMGetCredentialReportRejectsMissingGeneratedTime(t *testing.T) {
+	client := &mockAWSIAM{}
+	collector := newAWSIAMTestCollector(client, "123456789012")
+	client.credentialReport.GeneratedTime = nil
+
+	_, err := collector.getCredentialReport(context.Background(), 1, 0)
+	if err == nil {
+		t.Fatal("expected missing generation timestamp error")
+	}
+	if !strings.Contains(err.Error(), "no generation timestamp") {
+		t.Fatalf("expected missing generation timestamp error, got: %v", err)
+	}
+	if client.credentialReportCalls != 1 {
+		t.Fatalf("expected one retrieval attempt, got %d", client.credentialReportCalls)
+	}
+}
+
+func TestAssessAWSIAMEvidenceFreshness(t *testing.T) {
+	evaluatedAt := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name       string
+		generated  *time.Time
+		evaluated  time.Time
+		maxAge     time.Duration
+		wantStatus AWSIAMEvidenceFreshnessStatus
+		wantAge    int64
+	}{
+		{
+			name:       "fresh",
+			generated:  timePtr(evaluatedAt.Add(-2 * time.Hour)),
+			evaluated:  evaluatedAt,
+			maxAge:     4 * time.Hour,
+			wantStatus: AWSIAMEvidenceFreshnessFresh,
+			wantAge:    7200,
+		},
+		{
+			name:       "exact maximum age remains fresh",
+			generated:  timePtr(evaluatedAt.Add(-4 * time.Hour)),
+			evaluated:  evaluatedAt,
+			maxAge:     4 * time.Hour,
+			wantStatus: AWSIAMEvidenceFreshnessFresh,
+			wantAge:    14400,
+		},
+		{
+			name:       "stale",
+			generated:  timePtr(evaluatedAt.Add(-4*time.Hour - time.Second)),
+			evaluated:  evaluatedAt,
+			maxAge:     4 * time.Hour,
+			wantStatus: AWSIAMEvidenceFreshnessStale,
+			wantAge:    14401,
+		},
+		{
+			name:       "future generation timestamp",
+			generated:  timePtr(evaluatedAt.Add(time.Minute)),
+			evaluated:  evaluatedAt,
+			maxAge:     4 * time.Hour,
+			wantStatus: AWSIAMEvidenceFreshnessUnknown,
+		},
+		{
+			name:       "missing generation timestamp",
+			evaluated:  evaluatedAt,
+			maxAge:     4 * time.Hour,
+			wantStatus: AWSIAMEvidenceFreshnessUnknown,
+		},
+		{
+			name:       "zero evaluation timestamp",
+			generated:  timePtr(evaluatedAt),
+			maxAge:     4 * time.Hour,
+			wantStatus: AWSIAMEvidenceFreshnessUnknown,
+		},
+		{
+			name:       "invalid maximum age",
+			generated:  timePtr(evaluatedAt),
+			evaluated:  evaluatedAt,
+			wantStatus: AWSIAMEvidenceFreshnessUnknown,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := assessAWSIAMEvidenceFreshness(tt.generated, tt.evaluated, tt.maxAge)
+			if got.Status != tt.wantStatus {
+				t.Errorf("status = %q, want %q", got.Status, tt.wantStatus)
+			}
+			if got.AgeSeconds != tt.wantAge {
+				t.Errorf("age_seconds = %d, want %d", got.AgeSeconds, tt.wantAge)
+			}
+			if got.MaxAgeSeconds != int64(tt.maxAge.Seconds()) {
+				t.Errorf("max_age_seconds = %d, want %d",
+					got.MaxAgeSeconds, int64(tt.maxAge.Seconds()))
+			}
+		})
+	}
+}
+
+func timePtr(value time.Time) *time.Time {
+	return &value
 }

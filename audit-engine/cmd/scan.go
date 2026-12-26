@@ -57,76 +57,25 @@ security checks and combine their findings into one audit report.`,
 		if err != nil {
 			return err
 		}
-		var cloudCollector cloud.Collector
-		var awsCostAssessor audit.AWSCostAssessor
-		var awsComputeOptimizerAssessor audit.AWSComputeOptimizerAssessor
-
-		var awsIAMAssessor audit.AWSIAMAssessor
 		selection, err := resolveCloudProvider(scanCloudProvider, scanCloudProject)
 		if err != nil {
 			return err
 		}
 
-		if selection.enabled {
-			switch selection.provider {
-			case "gcp":
-				collector, err := cloud.NewGCPCollector(ctx)
-				if err != nil {
-					return fmt.Errorf("initialize GCP cloud collector: %w", err)
-				}
-				cloudCollector = collector
-
-			case "aws":
-				collector, err := cloud.NewAWSCollector(ctx, scanAWSRegion)
-				if err != nil {
-					return fmt.Errorf("initialize AWS cloud collector: %w", err)
-				}
-				cloudCollector = collector
-
-				costAssessor, err := cloud.NewAWSCostCollector(
-					ctx,
-					cloud.AWSCostOptimizationHubRegion,
-				)
-				if err != nil {
-					awsCostAssessor = awsCostInitErrorAssessor{
-						err:    err,
-						region: cloud.AWSCostOptimizationHubRegion,
-					}
-				} else {
-					awsCostAssessor = costAssessor
-				}
-
-				computeOptimizerAssessor, err := cloud.NewAWSComputeOptimizerCollector(
-					ctx,
-					scanAWSRegion,
-				)
-				if err != nil {
-					awsComputeOptimizerAssessor = awsComputeOptimizerInitErrorAssessor{
-						err:    err,
-						region: scanAWSRegion,
-					}
-				} else {
-					awsComputeOptimizerAssessor = computeOptimizerAssessor
-				}
-
-				iamAssessor, err := cloud.NewAWSIAMCollector(ctx, scanAWSRegion)
-				if err != nil {
-					awsIAMAssessor = awsIAMInitErrorAssessor{err: err}
-				} else {
-					awsIAMAssessor = iamAssessor
-				}
-			}
+		components, err := initializeCloudAssessors(ctx, selection, scanAWSRegion)
+		if err != nil {
+			return err
 		}
 
 		report := audit.Run(ctx, scanner, audit.Config{
 			TargetPath:                  scanTarget,
 			Timeout:                     scanTimeout,
-			CloudCollector:              cloudCollector,
-			AWSCostAssessor:             awsCostAssessor,
-			AWSComputeOptimizerAssessor: awsComputeOptimizerAssessor,
-			AWSIAMAssessor:              awsIAMAssessor,
+			CloudCollector:              components.collector,
+			AWSCostAssessor:             components.costAssessor,
+			AWSComputeOptimizerAssessor: components.computeOptimizerAssessor,
+			AWSIAMAssessor:              components.iamAssessor,
 			CloudConfig: cloud.Config{
-				ProjectID: selection.projectID,
+				ProjectID: components.projectID,
 			},
 		})
 
