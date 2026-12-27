@@ -7,8 +7,8 @@ import (
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/cloud"
 )
 
-// RunAWSIAMChecks evaluates credential-report evidence for high-confidence
-// IAM identity security issues. Incomplete or stale evidence is not evaluated.
+// RunAWSIAMChecks evaluates authorization documents and credential-report
+// evidence independently. Each check family requires its own complete evidence.
 func RunAWSIAMChecks(report *Report, assessment *cloud.AWSIAMAssessment) {
 	if report == nil || assessment == nil {
 		return
@@ -16,6 +16,9 @@ func RunAWSIAMChecks(report *Report, assessment *cloud.AWSIAMAssessment) {
 	if assessment.Provider != cloud.ProviderAWS {
 		return
 	}
+
+	checkAWSIAMUnrestrictedPolicyGrants(report, assessment)
+
 	if assessment.CredentialReportCoverage.Status != cloud.CoverageCompleted {
 		return
 	}

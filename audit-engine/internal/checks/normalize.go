@@ -9,14 +9,17 @@ import (
 )
 
 type findingIdentity struct {
-	Source    string   `json:"source"`
-	Category  string   `json:"category"`
-	RuleID    string   `json:"rule_id"`
-	Asset     string   `json:"asset"`
-	Role      string   `json:"role,omitempty"`
-	Members   []string `json:"members,omitempty"`
-	Condition any      `json:"condition,omitempty"`
-	KeyName   string   `json:"key_name,omitempty"`
+	Source     string   `json:"source"`
+	Category   string   `json:"category"`
+	RuleID     string   `json:"rule_id"`
+	Asset      string   `json:"asset"`
+	Role       string   `json:"role,omitempty"`
+	Members    []string `json:"members,omitempty"`
+	Condition  any      `json:"condition,omitempty"`
+	KeyName    string   `json:"key_name,omitempty"`
+	PolicyARN  string   `json:"policy_arn,omitempty"`
+	PolicyName string   `json:"policy_name,omitempty"`
+	PolicyType string   `json:"policy_type,omitempty"`
 }
 
 func evidenceStrings(value any) []string {
@@ -65,6 +68,11 @@ func stableFingerprint(f Finding) string {
 		if identity.KeyName == "" {
 			identity.KeyName = f.Asset
 		}
+
+	case "AWS-IAM004":
+		identity.PolicyARN, _ = f.Evidence["policy_arn"].(string)
+		identity.PolicyName, _ = f.Evidence["policy_name"].(string)
+		identity.PolicyType, _ = f.Evidence["policy_type"].(string)
 	}
 
 	data, err := json.Marshal(identity)

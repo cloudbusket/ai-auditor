@@ -1188,8 +1188,8 @@ func TestRunAWSIAMAssessmentSuccess(t *testing.T) {
 	if !foundIAMFindings["AWS-IAM001"] || !foundIAMFindings["AWS-IAM002"] {
 		t.Errorf("runner did not emit expected root IAM findings: %+v", report.Findings)
 	}
-	if len(report.Coverage) != 5 {
-		t.Fatalf("expected five IAM coverage records, got %d", len(report.Coverage))
+	if len(report.Coverage) != 6 {
+		t.Fatalf("expected six IAM coverage records, got %d", len(report.Coverage))
 	}
 	expectedCoverage := map[string]checks.CoverageStatus{
 		"iam_account_identity":      checks.CoverageCompleted,
@@ -1197,6 +1197,7 @@ func TestRunAWSIAMAssessmentSuccess(t *testing.T) {
 		"iam_account_summary":       checks.CoverageCompleted,
 		"iam_credential_report":     checks.CoverageCompleted,
 		"iam_password_policy":       checks.CoverageNotConfigured,
+		"iam_policy_analysis":       checks.CoverageNoData,
 	}
 	for category, expectedStatus := range expectedCoverage {
 		found := false
@@ -1319,8 +1320,8 @@ func TestRunAWSIAMAssessmentNilResult(t *testing.T) {
 	if report.AWSIAMAssessment == nil {
 		t.Fatal("expected synthesized IAM error assessment")
 	}
-	if len(report.Coverage) != 5 {
-		t.Fatalf("expected five IAM coverage records, got %d", len(report.Coverage))
+	if len(report.Coverage) != 6 {
+		t.Fatalf("expected six IAM coverage records, got %d", len(report.Coverage))
 	}
 	for _, coverage := range report.Coverage {
 		if coverage.Status != checks.CoverageError {
