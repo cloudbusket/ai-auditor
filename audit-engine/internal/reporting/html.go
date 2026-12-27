@@ -37,19 +37,20 @@ type coverageGap struct {
 }
 
 type reportData struct {
-	Report            checks.Report
-	Generated         string
-	Executive         string
-	TotalFindings     int
-	RiskCounts        []riskCount
-	PriorityCounts    []riskCount
-	AssessmentBlocked int
-	TopFindings       []checks.Finding
-	Actions           []string
-	Findings          []checks.Finding
-	CoverageSummary   coverageSummary
-	CoverageGaps      []coverageGap
-	AWSCost           awsCostSummary
+	Report                       checks.Report
+	Generated                    string
+	Executive                    string
+	TotalFindings                int
+	RiskCounts                   []riskCount
+	PriorityCounts               []riskCount
+	AssessmentBlocked            int
+	TopFindings                  []checks.Finding
+	Actions                      []string
+	Findings                     []checks.Finding
+	CoverageSummary              coverageSummary
+	CoverageGaps                 []coverageGap
+	AWSCost                      awsCostSummary
+	AWSRecommendationComparisons []awsRecommendationComparison
 }
 
 type awsCostCurrencyTotal struct {
@@ -397,7 +398,7 @@ footer{text-align:center;padding:22px;color:var(--muted);font-size:13px}
 <p><strong>Recommended resource:</strong> {{if .RecommendedResourceType}}{{.RecommendedResourceType}}{{else}}Not provided{{end}}{{if .RecommendedResourceSummary}} — {{.RecommendedResourceSummary}}{{end}}</p>
 <p><strong>Estimated monthly cost:</strong> {{if .EstimatedMonthlyCost}}{{formatFloat .EstimatedMonthlyCost}}{{if .CurrencyCode}} {{.CurrencyCode}}{{else}} (currency not supplied){{end}}{{else}}Not provided{{end}}</p>
 <p><strong>Estimated monthly savings:</strong> {{if .EstimatedMonthlySavings}}{{formatFloat .EstimatedMonthlySavings}}{{if .CurrencyCode}} {{.CurrencyCode}}{{else}} (currency not supplied){{end}}{{else}}Not provided{{end}}</p>
-<p><strong>Estimated savings percentage:</strong> {{if .EstimatedSavingsPercentage}}{{printf "%.2f%%" .EstimatedSavingsPercentage}}{{else}}Not provided{{end}}</p>
+<p><strong>Estimated savings percentage:</strong> {{if .EstimatedSavingsPercentage}}{{formatFloat .EstimatedSavingsPercentage}}%{{else}}Not provided{{end}}</p>
 <p><strong>Lookback period:</strong> {{if .RecommendationLookbackPeriodDays}}{{.RecommendationLookbackPeriodDays}} days{{else}}Not provided{{end}}</p>
 <p><strong>Last refreshed:</strong> {{if .LastRefreshTimestamp}}{{formatTime .LastRefreshTimestamp}}{{else}}Not provided{{end}}</p>
 <p><strong>Restart needed:</strong> {{if .RestartNeeded}}{{.RestartNeeded}}{{else}}Not provided{{end}} · <strong>Rollback possible:</strong> {{if .RollbackPossible}}{{.RollbackPossible}}{{else}}Not provided{{end}}</p>
@@ -509,6 +510,65 @@ footer{text-align:center;padding:22px;color:var(--muted);font-size:13px}
 </section>
 {{end}}
 
+{{if .AWSRecommendationComparisons}}
+<section>
+<h2>Recommendation Source Comparison</h2>
+<p>Cost Optimization Hub and Compute Optimizer are independent AWS services. Their recommendations and savings estimates may use different analysis inputs, discount assumptions, and refresh times. This comparison preserves each source's reported values; it does not combine savings or designate either service as authoritative.</p>
+<table>
+<thead>
+<tr>
+<th>EC2 instance</th>
+<th>Current type</th>
+<th>Cost Optimization Hub recommendation</th>
+<th>Compute Optimizer rank-1 recommendation</th>
+<th>Comparison</th>
+</tr>
+</thead>
+<tbody>
+{{range .AWSRecommendationComparisons}}
+<tr>
+<td>{{.InstanceID}}</td>
+<td>{{.CurrentType}}</td>
+<td>{{.CostRecommendedType}}</td>
+<td>{{.OptimizerRecommendedType}}</td>
+<td>{{.Result}}</td>
+</tr>
+{{end}}
+</tbody>
+</table>
+<h3>Source-specific savings and refresh data</h3>
+<table>
+<thead>
+<tr>
+<th>EC2 instance</th>
+<th>Cost Optimization Hub monthly savings</th>
+<th>Cost Optimization Hub savings percentage</th>
+<th>Cost Optimization Hub refresh</th>
+<th>Compute Optimizer monthly savings (before discounts)</th>
+<th>Compute Optimizer savings percentage</th>
+<th>Compute Optimizer monthly savings (after discounts)</th>
+<th>Compute Optimizer refresh</th>
+</tr>
+</thead>
+<tbody>
+{{range .AWSRecommendationComparisons}}
+<tr>
+<td>{{.InstanceID}}</td>
+<td>{{.CostSavings}}</td>
+<td>{{.CostSavingsPercent}}</td>
+<td>{{.CostRefresh}}</td>
+<td>{{.OptimizerSavings}}</td>
+<td>{{.OptimizerSavingsPercent}}</td>
+<td>{{.OptimizerSavingsAfter}}</td>
+<td>{{.OptimizerRefresh}}</td>
+</tr>
+{{end}}
+</tbody>
+</table>
+<p><strong>Decision guidance:</strong> Investigate source disagreements before changing instance types. Validate workload utilization, compatibility, migration effort, availability requirements, and current pricing. Reassess after any approved change.</p>
+</section>
+{{end}}
+
 <section>
 <h2>Detailed Findings</h2>
 {{if .Findings}}
@@ -585,6 +645,10 @@ func RenderHTML(report checks.Report) ([]byte, error) {
 		CoverageSummary:   coverageStats,
 		CoverageGaps:      coverageGaps,
 		AWSCost:           summarizeAWSCost(report.AWSCostAssessment),
+		AWSRecommendationComparisons: compareAWSRecommendations(
+			report.AWSCostAssessment,
+			report.AWSComputeOptimizerAssessment,
+		),
 	}
 
 	data.Executive = executiveSummary(report)
@@ -597,11 +661,11 @@ func RenderHTML(report checks.Report) ([]byte, error) {
 	return output.Bytes(), nil
 }
 func summarizeCoverage(records []checks.Coverage) (coverageSummary, []coverageGap) {
-	summary := coverageSummary{
-		Total: len(records),
-	}
+	summary := coverageSummary{Total: len(records)}
 	gaps := make([]coverageGap, 0)
 
+	// Preserve the original record counts, even when related limitations
+	// are grouped into one explanatory gap below.
 	for _, record := range records {
 		switch record.Status {
 		case checks.CoverageCompleted:
@@ -622,6 +686,52 @@ func summarizeCoverage(records []checks.Coverage) (coverageSummary, []coverageGa
 			summary.Errors++
 		default:
 			summary.Errors++
+		}
+	}
+
+	// Only group the two dependent AWS Organizations limitations when
+	// both records explicitly identify the standalone-account condition.
+	metadataIndex, accountsIndex := -1, -1
+	metadataCount, accountsCount := 0, 0
+
+	for i, record := range records {
+		if !strings.EqualFold(strings.TrimSpace(record.Provider), "AWS") ||
+			record.Status != checks.CoverageNotConfigured {
+			continue
+		}
+
+		switch strings.TrimSpace(record.Category) {
+		case "organizations_metadata":
+			metadataCount++
+			metadataIndex = i
+		case "organization_accounts":
+			accountsCount++
+			accountsIndex = i
+		}
+	}
+
+	groupOrganizations := metadataCount == 1 &&
+		accountsCount == 1 &&
+		metadataIndex >= 0 &&
+		accountsIndex >= 0 &&
+		strings.Contains(records[metadataIndex].Message, "AWSOrganizationsNotInUseException") &&
+		strings.Contains(records[accountsIndex].Message, "AWS Organizations is not enabled for this account") &&
+		strings.Contains(records[accountsIndex].Message, "account enumeration is unavailable")
+
+	for i, record := range records {
+		if groupOrganizations && i == accountsIndex {
+			continue
+		}
+
+		if groupOrganizations && i == metadataIndex {
+			gaps = append(gaps, coverageGap{
+				Provider: record.Provider,
+				Category: "organizations_metadata / organization_accounts",
+				Status:   displayLabel(string(checks.CoverageNotConfigured)),
+				Message: strings.TrimSpace(record.Message) + "; " +
+					strings.TrimSpace(records[accountsIndex].Message),
+			})
+			continue
 		}
 
 		switch record.Status {
@@ -648,7 +758,6 @@ func summarizeCoverage(records []checks.Coverage) (coverageSummary, []coverageGa
 
 	return summary, gaps
 }
-
 func coverageStatusExplanation(status checks.CoverageStatus) string {
 	switch status {
 	case checks.CoveragePartial:

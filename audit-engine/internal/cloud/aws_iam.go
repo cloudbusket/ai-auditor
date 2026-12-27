@@ -736,6 +736,7 @@ func (c *AWSIAMCollector) Assess(
 		result.PasswordPolicy = passwordPolicy
 		if !passwordPolicy.Present {
 			passwordStatus = CoverageNotConfigured
+			passwordErr = fmt.Errorf("No account-level IAM password policy is configured; AWS does not return a custom password policy for this account")
 		}
 	}
 	passwordCount := int64(0)

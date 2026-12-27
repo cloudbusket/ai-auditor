@@ -135,6 +135,7 @@ func newAWSIAMTestCollector(client *mockAWSIAM, accountID string) *AWSIAMCollect
 			PasswordPolicy: &iamtypes.PasswordPolicy{},
 		}
 	}
+
 	return &AWSIAMCollector{
 		Client: client,
 		STSClient: &mockAWSIAMSTS{
@@ -504,6 +505,13 @@ func TestAWSIAMAssessCredentialAndPasswordPolicyCoverageFailures(t *testing.T) {
 			if result.PasswordPolicyCoverage.Status != tt.wantPassword {
 				t.Errorf("password policy status = %s, want %s",
 					result.PasswordPolicyCoverage.Status, tt.wantPassword)
+			}
+			if tt.name == "password policy not configured" {
+				wantMessage := "No account-level IAM password policy is configured; AWS does not return a custom password policy for this account"
+				if result.PasswordPolicyCoverage.Message != wantMessage {
+					t.Errorf("password policy message = %q, want %q",
+						result.PasswordPolicyCoverage.Message, wantMessage)
+				}
 			}
 			if result.Status != tt.wantOverall {
 				t.Errorf("overall status = %s, want %s",

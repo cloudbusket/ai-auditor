@@ -442,6 +442,79 @@ func TestRenderHTMLCoverageSummaryAndGaps(t *testing.T) {
 	}
 }
 
+func TestSummarizeCoverageGroupsStandaloneAWSOrganizationsLimitations(t *testing.T) {
+	records := []checks.Coverage{
+		{
+			Provider: "AWS",
+			Category: "organizations_metadata",
+			Status:   checks.CoverageNotConfigured,
+			Message:  "DescribeOrganization failed: AWSOrganizationsNotInUseException",
+		},
+		{
+			Provider: "AWS",
+			Category: "organization_accounts",
+			Status:   checks.CoverageNotConfigured,
+			Message:  "AWS Organizations is not enabled for this account; organization account enumeration is unavailable",
+		},
+	}
+
+	summary, gaps := summarizeCoverage(records)
+
+	if summary.Total != 2 || summary.NotConfigured != 2 {
+		t.Errorf("coverage counts = total %d, not configured %d; want 2 and 2",
+			summary.Total, summary.NotConfigured)
+	}
+	if len(gaps) != 1 {
+		t.Fatalf("gap count = %d, want 1", len(gaps))
+	}
+	if !strings.Contains(gaps[0].Category, "organizations_metadata") ||
+		!strings.Contains(gaps[0].Category, "organization_accounts") {
+		t.Errorf("grouped category = %q; expected both Organizations categories", gaps[0].Category)
+	}
+	if !strings.Contains(gaps[0].Message, "AWSOrganizationsNotInUseException") ||
+		!strings.Contains(gaps[0].Message, "account enumeration is unavailable") {
+		t.Errorf("grouped message lost source details: %q", gaps[0].Message)
+	}
+}
+
+func TestSummarizeCoverageDoesNotGroupUnrelatedOrganizationsFailures(t *testing.T) {
+	tests := []struct {
+		name    string
+		records []checks.Coverage
+	}{
+		{
+			name: "permission denied",
+			records: []checks.Coverage{
+				{Provider: "AWS", Category: "organizations_metadata", Status: checks.CoveragePermissionDenied, Message: "AccessDenied"},
+				{Provider: "AWS", Category: "organization_accounts", Status: checks.CoveragePartial, Message: "Enumeration not attempted"},
+			},
+		},
+		{
+			name: "unrelated not configured reason",
+			records: []checks.Coverage{
+				{Provider: "AWS", Category: "organizations_metadata", Status: checks.CoverageNotConfigured, Message: "AWS Organizations client is not configured"},
+				{Provider: "AWS", Category: "organization_accounts", Status: checks.CoverageNotConfigured, Message: "AWS Organizations is not enabled for this account; organization account enumeration is unavailable"},
+			},
+		},
+		{
+			name: "different provider",
+			records: []checks.Coverage{
+				{Provider: "GCP", Category: "organizations_metadata", Status: checks.CoverageNotConfigured, Message: "AWSOrganizationsNotInUseException"},
+				{Provider: "AWS", Category: "organization_accounts", Status: checks.CoverageNotConfigured, Message: "AWS Organizations is not enabled for this account; organization account enumeration is unavailable"},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, gaps := summarizeCoverage(tt.records)
+			if len(gaps) != 2 {
+				t.Errorf("gap count = %d, want 2; unrelated failures must remain separate", len(gaps))
+			}
+		})
+	}
+}
+
 func TestRenderHTMLAWSCostOptimization(t *testing.T) {
 	usd := "USD"
 	eur := "EUR"
@@ -449,6 +522,7 @@ func TestRenderHTMLAWSCostOptimization(t *testing.T) {
 	savingsUSD := float64(12.50)
 	savingsEUR := float64(3.25)
 	savingsUnknown := float64(4.00)
+	savingsPercentage := float64(14.76)
 	resource := "i-1234567890"
 	action := "Rightsize"
 	region := "ap-south-1"
@@ -463,15 +537,17 @@ func TestRenderHTMLAWSCostOptimization(t *testing.T) {
 			Status:           cloud.CoverageCompleted,
 			Recommendations: []cloud.AWSCostRecommendation{
 				{
-					ResourceID:              &resource,
-					ActionType:              &action,
-					Region:                  &region,
-					CurrencyCode:            &usd,
-					EstimatedMonthlySavings: &zero,
+					ResourceID:                 &resource,
+					ActionType:                 &action,
+					Region:                     &region,
+					CurrencyCode:               &usd,
+					EstimatedMonthlySavings:    &zero,
+					EstimatedSavingsPercentage: &zero,
 				},
 				{
-					CurrencyCode:            &usd,
-					EstimatedMonthlySavings: &savingsUSD,
+					CurrencyCode:               &usd,
+					EstimatedMonthlySavings:    &savingsUSD,
+					EstimatedSavingsPercentage: &savingsPercentage,
 				},
 				{
 					CurrencyCode:            &eur,
@@ -506,6 +582,9 @@ func TestRenderHTMLAWSCostOptimization(t *testing.T) {
 		"i-1234567890",
 		"Rightsize",
 		"ap-south-1",
+		"Estimated savings percentage:</strong> 0.00%",
+		"Estimated savings percentage:</strong> 14.76%",
+		"Estimated savings percentage:</strong> Not provided",
 	}
 	for _, value := range required {
 		if !strings.Contains(output, value) {
