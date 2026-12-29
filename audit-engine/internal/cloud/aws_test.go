@@ -10,6 +10,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/organizations"
 	orgtypes "github.com/aws/aws-sdk-go-v2/service/organizations/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
@@ -44,6 +45,88 @@ func (m *mockAWSEC2) DescribeInstances(
 ) (*ec2.DescribeInstancesOutput, error) {
 	m.calls++
 	return m.output, m.err
+}
+
+type mockAWSEC2Network struct {
+	securityGroupPages  map[string]*ec2.DescribeSecurityGroupsOutput
+	routeTablePages     map[string]*ec2.DescribeRouteTablesOutput
+	networkACLPages     map[string]*ec2.DescribeNetworkAclsOutput
+	securityGroupErrors map[string]error
+	routeTableErrors    map[string]error
+	networkACLErrors    map[string]error
+	securityGroupCalls  int
+	routeTableCalls     int
+	networkACLCalls     int
+	securityGroupTokens []string
+	routeTableTokens    []string
+	networkACLTokens    []string
+	subnetPages         map[string]*ec2.DescribeSubnetsOutput
+	subnetErrors        map[string]error
+	subnetCalls         int
+	subnetTokens        []string
+}
+
+func (m *mockAWSEC2Network) DescribeSecurityGroups(
+	_ context.Context,
+	input *ec2.DescribeSecurityGroupsInput,
+	_ ...func(*ec2.Options),
+) (*ec2.DescribeSecurityGroupsOutput, error) {
+	m.securityGroupCalls++
+	token := awsNetworkTestToken(input.NextToken)
+	m.securityGroupTokens = append(m.securityGroupTokens, token)
+	if err := m.securityGroupErrors[token]; err != nil {
+		return nil, err
+	}
+	return m.securityGroupPages[token], nil
+}
+
+func (m *mockAWSEC2Network) DescribeRouteTables(
+	_ context.Context,
+	input *ec2.DescribeRouteTablesInput,
+	_ ...func(*ec2.Options),
+) (*ec2.DescribeRouteTablesOutput, error) {
+	m.routeTableCalls++
+	token := awsNetworkTestToken(input.NextToken)
+	m.routeTableTokens = append(m.routeTableTokens, token)
+	if err := m.routeTableErrors[token]; err != nil {
+		return nil, err
+	}
+	return m.routeTablePages[token], nil
+}
+
+func (m *mockAWSEC2Network) DescribeNetworkAcls(
+	_ context.Context,
+	input *ec2.DescribeNetworkAclsInput,
+	_ ...func(*ec2.Options),
+) (*ec2.DescribeNetworkAclsOutput, error) {
+	m.networkACLCalls++
+	token := awsNetworkTestToken(input.NextToken)
+	m.networkACLTokens = append(m.networkACLTokens, token)
+	if err := m.networkACLErrors[token]; err != nil {
+		return nil, err
+	}
+	return m.networkACLPages[token], nil
+}
+
+func (m *mockAWSEC2Network) DescribeSubnets(
+	_ context.Context,
+	input *ec2.DescribeSubnetsInput,
+	_ ...func(*ec2.Options),
+) (*ec2.DescribeSubnetsOutput, error) {
+	m.subnetCalls++
+	token := awsNetworkTestToken(input.NextToken)
+	m.subnetTokens = append(m.subnetTokens, token)
+	if err := m.subnetErrors[token]; err != nil {
+		return nil, err
+	}
+	return m.subnetPages[token], nil
+}
+
+func awsNetworkTestToken(token *string) string {
+	if token == nil {
+		return ""
+	}
+	return *token
 }
 
 type mockAWSOrganizations struct {
@@ -89,6 +172,365 @@ func findAWSCoverage(inventory Inventory, category string) (Coverage, bool) {
 		}
 	}
 	return Coverage{}, false
+}
+
+func TestAWSCollectorDiscoverEC2NetworkResourcesWithPagination(t *testing.T) {
+	next := "page-2"
+	stsMock := &mockAWSSTS{
+		output: &sts.GetCallerIdentityOutput{
+			Account: aws.String("111122223333"),
+			Arn:     aws.String("arn:aws:iam::111122223333:user/auditor"),
+			UserId:  aws.String("AIDAEXAMPLE"),
+		},
+	}
+	ec2Mock := &mockAWSEC2{
+		output: &ec2.DescribeInstancesOutput{},
+	}
+	networkMock := &mockAWSEC2Network{
+		securityGroupPages: map[string]*ec2.DescribeSecurityGroupsOutput{
+			"": {
+				SecurityGroups: []ec2types.SecurityGroup{{
+					GroupId:     aws.String("sg-0123456789abcdef0"),
+					GroupName:   aws.String("web"),
+					Description: aws.String("Web access"),
+					VpcId:       aws.String("vpc-0123456789abcdef0"),
+					IpPermissions: []ec2types.IpPermission{{
+						IpProtocol: aws.String("tcp"),
+						FromPort:   aws.Int32(443),
+						ToPort:     aws.Int32(443),
+						IpRanges: []ec2types.IpRange{{
+							CidrIp: aws.String("0.0.0.0/0"),
+						}},
+					}},
+					IpPermissionsEgress: []ec2types.IpPermission{{
+						IpProtocol: aws.String("-1"),
+						IpRanges: []ec2types.IpRange{{
+							CidrIp: aws.String("0.0.0.0/0"),
+						}},
+					}},
+				}},
+				NextToken: &next,
+			},
+			"page-2": {
+				SecurityGroups: []ec2types.SecurityGroup{{
+					GroupId:   aws.String("sg-abcdef01234567890"),
+					GroupName: aws.String("internal"),
+				}},
+			},
+		},
+		routeTablePages: map[string]*ec2.DescribeRouteTablesOutput{
+			"": {
+				RouteTables: []ec2types.RouteTable{{
+					RouteTableId: aws.String("rtb-0123456789abcdef0"),
+					VpcId:        aws.String("vpc-0123456789abcdef0"),
+					Associations: []ec2types.RouteTableAssociation{{
+						RouteTableAssociationId: aws.String("rtbassoc-0123456789"),
+						Main:                    aws.Bool(true),
+						AssociationState: &ec2types.RouteTableAssociationState{
+							State: ec2types.RouteTableAssociationStateCodeAssociated,
+						},
+					}},
+					Routes: []ec2types.Route{{
+						DestinationCidrBlock: aws.String("0.0.0.0/0"),
+						GatewayId:            aws.String("igw-0123456789abcdef0"),
+						State:                ec2types.RouteStateActive,
+						Origin:               ec2types.RouteOriginCreateRoute,
+					}},
+				}},
+				NextToken: &next,
+			},
+			"page-2": {
+				RouteTables: []ec2types.RouteTable{{
+					RouteTableId: aws.String("rtb-abcdef01234567890"),
+					VpcId:        aws.String("vpc-0123456789abcdef0"),
+				}},
+			},
+		},
+		subnetPages: map[string]*ec2.DescribeSubnetsOutput{
+			"": {
+				Subnets: []ec2types.Subnet{{
+					SubnetId:                aws.String("subnet-0123456789abcdef0"),
+					VpcId:                   aws.String("vpc-0123456789abcdef0"),
+					CidrBlock:               aws.String("172.31.1.0/24"),
+					AvailabilityZone:        aws.String("eu-north-1a"),
+					AvailabilityZoneId:      aws.String("eun1-az1"),
+					State:                   ec2types.SubnetStateAvailable,
+					MapPublicIpOnLaunch:     aws.Bool(true),
+					DefaultForAz:            aws.Bool(false),
+					OwnerId:                 aws.String("111122223333"),
+					AvailableIpAddressCount: aws.Int32(240),
+					Ipv6CidrBlockAssociationSet: []ec2types.SubnetIpv6CidrBlockAssociation{{
+						Ipv6CidrBlock: aws.String("2001:db8:1::/64"),
+						Ipv6CidrBlockState: &ec2types.SubnetCidrBlockState{
+							State: ec2types.SubnetCidrBlockStateCodeAssociated,
+						},
+					}},
+				}},
+				NextToken: &next,
+			},
+			"page-2": {
+				Subnets: []ec2types.Subnet{{
+					SubnetId:  aws.String("subnet-abcdef01234567890"),
+					VpcId:     aws.String("vpc-0123456789abcdef0"),
+					CidrBlock: aws.String("172.31.2.0/24"),
+					State:     ec2types.SubnetStateAvailable,
+				}},
+			},
+		},
+		networkACLPages: map[string]*ec2.DescribeNetworkAclsOutput{
+			"": {
+				NetworkAcls: []ec2types.NetworkAcl{{
+					NetworkAclId: aws.String("acl-0123456789abcdef0"),
+					VpcId:        aws.String("vpc-0123456789abcdef0"),
+					IsDefault:    aws.Bool(true),
+					Associations: []ec2types.NetworkAclAssociation{{
+						NetworkAclAssociationId: aws.String("aclassoc-0123456789"),
+						SubnetId:                aws.String("subnet-0123456789abcdef0"),
+					}},
+					Entries: []ec2types.NetworkAclEntry{{
+						RuleNumber: aws.Int32(100),
+						Protocol:   aws.String("6"),
+						RuleAction: ec2types.RuleActionAllow,
+						Egress:     aws.Bool(false),
+						CidrBlock:  aws.String("0.0.0.0/0"),
+						PortRange: &ec2types.PortRange{
+							From: aws.Int32(22),
+							To:   aws.Int32(22),
+						},
+					}},
+				}},
+				NextToken: &next,
+			},
+			"page-2": {
+				NetworkAcls: []ec2types.NetworkAcl{{
+					NetworkAclId: aws.String("acl-abcdef01234567890"),
+					VpcId:        aws.String("vpc-0123456789abcdef0"),
+				}},
+			},
+		},
+	}
+
+	collector := &AWSCollector{
+		STSClient:        stsMock,
+		EC2Client:        ec2Mock,
+		EC2NetworkClient: networkMock,
+		Region:           "eu-north-1",
+	}
+
+	inventory, err := collector.Discover(context.Background(), Config{})
+	if err != nil {
+		t.Fatalf("Discover() returned unexpected error: %v", err)
+	}
+
+	resources := make(map[string]Resource)
+	for _, resource := range inventory.Resources {
+		resources[resource.ID] = resource
+	}
+
+	expected := map[string]string{
+		"sg-0123456789abcdef0":     "aws.ec2.security_group",
+		"sg-abcdef01234567890":     "aws.ec2.security_group",
+		"rtb-0123456789abcdef0":    "aws.ec2.route_table",
+		"rtb-abcdef01234567890":    "aws.ec2.route_table",
+		"acl-0123456789abcdef0":    "aws.ec2.network_acl",
+		"acl-abcdef01234567890":    "aws.ec2.network_acl",
+		"subnet-0123456789abcdef0": "aws.ec2.subnet",
+		"subnet-abcdef01234567890": "aws.ec2.subnet",
+	}
+	for id, resourceType := range expected {
+		resource, found := resources[id]
+		if !found {
+			t.Errorf("resource %q not discovered", id)
+			continue
+		}
+		if resource.Type != resourceType {
+			t.Errorf("%s type = %q, want %q", id, resource.Type, resourceType)
+		}
+		if resource.Region != "eu-north-1" {
+			t.Errorf("%s region = %q, want eu-north-1", id, resource.Region)
+		}
+		if resource.Provider != ProviderAWS {
+			t.Errorf("%s provider = %q, want aws", id, resource.Provider)
+		}
+	}
+
+	group := resources["sg-0123456789abcdef0"]
+	ingress, ok := group.Properties["ingress_rules"].([]map[string]any)
+	if !ok || len(ingress) != 1 {
+		t.Fatalf("security group ingress rules = %#v, want one normalized rule", group.Properties["ingress_rules"])
+	}
+	if ingress[0]["protocol"] != "tcp" || ingress[0]["from_port"] != int32(443) {
+		t.Errorf("security group ingress rule = %#v, want TCP 443", ingress[0])
+	}
+	if got := ingress[0]["ipv4_ranges"].([]string); len(got) != 1 || got[0] != "0.0.0.0/0" {
+		t.Errorf("security group IPv4 ranges = %#v", got)
+	}
+	if egress, ok := group.Properties["egress_rules"].([]map[string]any); !ok || len(egress) != 1 {
+		t.Errorf("security group egress rules = %#v, want one rule", group.Properties["egress_rules"])
+	}
+
+	routeTable := resources["rtb-0123456789abcdef0"]
+	associations, ok := routeTable.Properties["associations"].([]map[string]any)
+	if !ok || len(associations) != 1 || associations[0]["main"] != true {
+		t.Errorf("route table associations = %#v, want main association", routeTable.Properties["associations"])
+	}
+	routes, ok := routeTable.Properties["routes"].([]map[string]any)
+	if !ok || len(routes) != 1 || routes[0]["gateway_id"] != "igw-0123456789abcdef0" {
+		t.Errorf("route table routes = %#v, want default route to internet gateway", routeTable.Properties["routes"])
+	}
+
+	acl := resources["acl-0123456789abcdef0"]
+	aclAssociations, ok := acl.Properties["associations"].([]map[string]string)
+	if !ok || len(aclAssociations) != 1 || aclAssociations[0]["subnet_id"] != "subnet-0123456789abcdef0" {
+		t.Errorf("network ACL associations = %#v", acl.Properties["associations"])
+	}
+	entries, ok := acl.Properties["entries"].([]map[string]any)
+	if !ok || len(entries) != 1 || entries[0]["rule_number"] != int32(100) {
+		t.Errorf("network ACL entries = %#v, want rule 100", acl.Properties["entries"])
+	}
+
+	subnet := resources["subnet-0123456789abcdef0"]
+	if subnet.Properties["cidr_block"] != "172.31.1.0/24" ||
+		subnet.Properties["map_public_ip_on_launch"] != true ||
+		subnet.Properties["availability_zone"] != "eu-north-1a" {
+		t.Errorf("subnet properties = %#v", subnet.Properties)
+	}
+	ipv6, ok := subnet.Properties["ipv6_cidr_block_associations"].([]map[string]string)
+	if !ok || len(ipv6) != 1 ||
+		ipv6[0]["ipv6_cidr_block"] != "2001:db8:1::/64" ||
+		ipv6[0]["state"] != "associated" {
+		t.Errorf("subnet IPv6 associations = %#v", subnet.Properties["ipv6_cidr_block_associations"])
+	}
+
+	for _, category := range []string{"ec2_security_groups", "ec2_route_tables", "ec2_network_acls", "ec2_subnets"} {
+		coverage, found := findAWSCoverage(inventory, category)
+		if !found {
+			t.Errorf("%s coverage not found", category)
+			continue
+		}
+		if coverage.Status != CoverageCompleted || coverage.ResourceCount != 2 {
+			t.Errorf("%s coverage = status %q, count %d; want completed, 2", category, coverage.Status, coverage.ResourceCount)
+		}
+		if coverage.StartedAt.IsZero() || coverage.CompletedAt.IsZero() {
+			t.Errorf("%s coverage timestamps are missing", category)
+		}
+	}
+
+	for name, tokens := range map[string][]string{
+		"security groups": networkMock.securityGroupTokens,
+		"route tables":    networkMock.routeTableTokens,
+		"network ACLs":    networkMock.networkACLTokens,
+		"subnets":         networkMock.subnetTokens,
+	} {
+		if len(tokens) != 2 || tokens[0] != "" || tokens[1] != "page-2" {
+			t.Errorf("%s pagination tokens = %#v, want [empty, page-2]", name, tokens)
+		}
+	}
+}
+
+func TestAWSCollectorDiscoverEC2NetworkPreservesPartialResultsAndContinues(t *testing.T) {
+	next := "page-2"
+	apiErr := &smithy.GenericAPIError{
+		Code:    "AccessDenied",
+		Message: "not authorized to describe security groups",
+	}
+
+	networkMock := &mockAWSEC2Network{
+		securityGroupPages: map[string]*ec2.DescribeSecurityGroupsOutput{
+			"": {
+				SecurityGroups: []ec2types.SecurityGroup{{
+					GroupId:   aws.String("sg-partial"),
+					GroupName: aws.String("partial-group"),
+				}},
+				NextToken: &next,
+			},
+		},
+		securityGroupErrors: map[string]error{
+			"page-2": apiErr,
+		},
+		routeTablePages: map[string]*ec2.DescribeRouteTablesOutput{
+			"": {
+				RouteTables: []ec2types.RouteTable{{
+					RouteTableId: aws.String("rtb-complete"),
+				}},
+			},
+		},
+		networkACLPages: map[string]*ec2.DescribeNetworkAclsOutput{
+			"": {
+				NetworkAcls: []ec2types.NetworkAcl{{
+					NetworkAclId: aws.String("acl-complete"),
+				}},
+			},
+		},
+	}
+
+	collector := &AWSCollector{
+		STSClient: &mockAWSSTS{
+			output: &sts.GetCallerIdentityOutput{
+				Account: aws.String("111122223333"),
+				Arn:     aws.String("arn:aws:iam::111122223333:user/auditor"),
+				UserId:  aws.String("AIDAEXAMPLE"),
+			},
+		},
+		EC2Client: &mockAWSEC2{
+			output: &ec2.DescribeInstancesOutput{},
+		},
+		EC2NetworkClient: networkMock,
+		Region:           "eu-north-1",
+	}
+
+	inventory, err := collector.Discover(context.Background(), Config{})
+	if err != nil {
+		t.Fatalf("Discover() returned unexpected error: %v", err)
+	}
+
+	found := make(map[string]bool)
+	for _, resource := range inventory.Resources {
+		found[resource.ID] = true
+	}
+	for _, id := range []string{"sg-partial", "rtb-complete", "acl-complete"} {
+		if !found[id] {
+			t.Errorf("resource %q missing; successful or partial results must be preserved", id)
+		}
+	}
+
+	cases := []struct {
+		category string
+		status   CoverageStatus
+		count    int64
+	}{
+		{"ec2_security_groups", CoveragePartial, 1},
+		{"ec2_route_tables", CoverageCompleted, 1},
+		{"ec2_network_acls", CoverageCompleted, 1},
+		{"ec2_subnets", CoverageError, 0},
+	}
+
+	for _, tc := range cases {
+		coverage, ok := findAWSCoverage(inventory, tc.category)
+		if !ok {
+			t.Errorf("%s coverage missing", tc.category)
+			continue
+		}
+		if coverage.Status != tc.status {
+			t.Errorf("%s status = %q, want %q", tc.category, coverage.Status, tc.status)
+		}
+		if coverage.ResourceCount != tc.count {
+			t.Errorf("%s resource count = %d, want %d", tc.category, coverage.ResourceCount, tc.count)
+		}
+		if tc.category == "ec2_security_groups" && !strings.Contains(coverage.Message, apiErr.Error()) {
+			t.Errorf("security group coverage message = %q, want API error", coverage.Message)
+		}
+	}
+
+	if networkMock.securityGroupCalls != 2 {
+		t.Errorf("security group API calls = %d, want 2", networkMock.securityGroupCalls)
+	}
+	if networkMock.routeTableCalls != 1 {
+		t.Errorf("route table API calls = %d, want 1 despite security group failure", networkMock.routeTableCalls)
+	}
+	if networkMock.networkACLCalls != 1 {
+		t.Errorf("network ACL API calls = %d, want 1 despite security group failure", networkMock.networkACLCalls)
+	}
 }
 
 func TestAWSCollectorDiscoverOrganizationsPaginatesAccounts(t *testing.T) {
@@ -299,10 +741,17 @@ func TestAWSCollectorDiscoverRecordsSuccessfulIdentityCoverage(t *testing.T) {
 		t.Errorf("AccountID = %q, want %q", inventory.AccountID, accountID)
 	}
 
-	if len(inventory.Coverage) != 4 {
-		t.Fatalf("coverage entries = %d, want 4", len(inventory.Coverage))
+	if len(inventory.Coverage) != 8 {
+		t.Fatalf("coverage entries = %d, want 8", len(inventory.Coverage))
 	}
-	for _, category := range []string{"organizations_metadata", "organization_accounts"} {
+	for _, category := range []string{
+		"organizations_metadata",
+		"organization_accounts",
+		"ec2_security_groups",
+		"ec2_route_tables",
+		"ec2_network_acls",
+		"ec2_subnets",
+	} {
 		coverage, found := findAWSCoverage(inventory, category)
 		if !found {
 			t.Errorf("%s coverage not found", category)
@@ -823,6 +1272,77 @@ func TestAWSCollectorDiscoverOrganizationsPaginationContextInterruption(t *testi
 			}
 			if accountResources != 1 {
 				t.Errorf("retained account resources = %d, want 1", accountResources)
+			}
+		})
+	}
+}
+
+func TestAWSCollectorDiscoverEC2NetworkEmptyAndNilResponses(t *testing.T) {
+	tests := []struct {
+		name           string
+		securityGroups *ec2.DescribeSecurityGroupsOutput
+		routeTables    *ec2.DescribeRouteTablesOutput
+		networkACLs    *ec2.DescribeNetworkAclsOutput
+		subnets        *ec2.DescribeSubnetsOutput
+		wantStatus     CoverageStatus
+	}{
+		{
+			name:           "empty successful responses",
+			securityGroups: &ec2.DescribeSecurityGroupsOutput{},
+			routeTables:    &ec2.DescribeRouteTablesOutput{},
+			networkACLs:    &ec2.DescribeNetworkAclsOutput{},
+			subnets:        &ec2.DescribeSubnetsOutput{},
+			wantStatus:     CoverageNoData,
+		},
+		{
+			name:       "nil responses",
+			wantStatus: CoverageError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			networkMock := &mockAWSEC2Network{
+				securityGroupPages: map[string]*ec2.DescribeSecurityGroupsOutput{
+					"": tt.securityGroups,
+				},
+				routeTablePages: map[string]*ec2.DescribeRouteTablesOutput{
+					"": tt.routeTables,
+				},
+				networkACLPages: map[string]*ec2.DescribeNetworkAclsOutput{
+					"": tt.networkACLs,
+				},
+				subnetPages: map[string]*ec2.DescribeSubnetsOutput{
+					"": tt.subnets,
+				},
+			}
+
+			inventory := Inventory{}
+			collector := &AWSCollector{EC2NetworkClient: networkMock}
+
+			collector.discoverEC2Network(context.Background(), &inventory, "eu-north-1")
+
+			for _, category := range []string{
+				"ec2_security_groups",
+				"ec2_route_tables",
+				"ec2_network_acls",
+				"ec2_subnets",
+			} {
+				coverage, found := findAWSCoverage(inventory, category)
+				if !found {
+					t.Errorf("coverage %q not recorded", category)
+					continue
+				}
+				if coverage.Status != tt.wantStatus {
+					t.Errorf(
+						"%s status = %q, want %q (message: %s)",
+						category, coverage.Status, tt.wantStatus, coverage.Message,
+					)
+				}
+				if coverage.ResourceCount != 0 {
+					t.Errorf("%s resource count = %d, want 0",
+						category, coverage.ResourceCount)
+				}
 			}
 		})
 	}

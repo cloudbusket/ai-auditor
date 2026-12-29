@@ -34,6 +34,34 @@ type AWSEC2API interface {
 	) (*ec2.DescribeInstancesOutput, error)
 }
 
+// AWSEC2NetworkAPI provides optional EC2 network configuration discovery.
+// It is kept separate from AWSEC2API so existing EC2 test doubles remain compatible.
+type AWSEC2NetworkAPI interface {
+	DescribeSecurityGroups(
+		ctx context.Context,
+		params *ec2.DescribeSecurityGroupsInput,
+		optFns ...func(*ec2.Options),
+	) (*ec2.DescribeSecurityGroupsOutput, error)
+
+	DescribeRouteTables(
+		ctx context.Context,
+		params *ec2.DescribeRouteTablesInput,
+		optFns ...func(*ec2.Options),
+	) (*ec2.DescribeRouteTablesOutput, error)
+
+	DescribeNetworkAcls(
+		ctx context.Context,
+		params *ec2.DescribeNetworkAclsInput,
+		optFns ...func(*ec2.Options),
+	) (*ec2.DescribeNetworkAclsOutput, error)
+
+	DescribeSubnets(
+		ctx context.Context,
+		params *ec2.DescribeSubnetsInput,
+		optFns ...func(*ec2.Options),
+	) (*ec2.DescribeSubnetsOutput, error)
+}
+
 // AWSOrganizationsAPI defines the Organizations operations required by the AWS collector.
 type AWSOrganizationsAPI interface {
 	DescribeOrganization(
@@ -52,6 +80,7 @@ type AWSOrganizationsAPI interface {
 type AWSCollector struct {
 	STSClient           AWSSTSAPI
 	EC2Client           AWSEC2API
+	EC2NetworkClient    AWSEC2NetworkAPI
 	OrganizationsClient AWSOrganizationsAPI
 	Region              string
 }
@@ -78,9 +107,12 @@ func NewAWSCollector(
 		)
 	}
 
+	ec2Client := ec2.NewFromConfig(cfg)
+
 	return &AWSCollector{
 		STSClient:           sts.NewFromConfig(cfg),
-		EC2Client:           ec2.NewFromConfig(cfg),
+		EC2Client:           ec2Client,
+		EC2NetworkClient:    ec2Client,
 		OrganizationsClient: organizations.NewFromConfig(cfg),
 		Region:              cfg.Region,
 	}, nil
@@ -221,11 +253,446 @@ func (c *AWSCollector) Discover(
 		DurationMs:    completed.Sub(started).Milliseconds(),
 	})
 
-	// Organizations is optional for single-account discovery. Run it after
-	// STS and EC2 so optional discovery cannot consume their scan deadline.
+	// Network configuration is optional and independently covered. Preserve
+	// successful EC2 instance discovery when a network API is unavailable.
+	c.discoverEC2Network(ctx, &inv, region)
+
+	// Organizations is optional for single-account discovery.
 	c.discoverOrganizations(ctx, &inv)
 
 	return inv, nil
+}
+
+// discoverEC2Network collects security groups, route tables, and network ACLs.
+// Each API has independent coverage so one permission failure does not hide
+// successful results from the other network APIs.
+func (c *AWSCollector) discoverEC2Network(ctx context.Context, inv *Inventory, region string) {
+	if c.EC2NetworkClient == nil {
+		now := time.Now().UTC()
+		message := "EC2 network client is not configured; network configuration discovery was not performed"
+		for _, category := range []string{"ec2_security_groups", "ec2_route_tables", "ec2_network_acls", "ec2_subnets"} {
+			inv.Coverage = append(inv.Coverage, Coverage{
+				Provider: ProviderAWS, Category: category, Status: CoverageNotConfigured,
+				Message: message, StartedAt: now, CompletedAt: now,
+			})
+		}
+		return
+	}
+
+	c.discoverEC2SecurityGroups(ctx, inv, region)
+	c.discoverEC2RouteTables(ctx, inv, region)
+	c.discoverEC2NetworkACLs(ctx, inv, region)
+	c.discoverEC2Subnets(ctx, inv, region)
+}
+
+func awsNetworkCoverage(
+	inv *Inventory,
+	category string,
+	started time.Time,
+	count int64,
+	err error,
+	repeatedToken bool,
+) {
+	completed := time.Now().UTC()
+	status := CoverageCompleted
+	message := ""
+
+	switch {
+	case repeatedToken:
+		status = CoveragePartial
+		message = "AWS returned a repeated pagination token; collection stopped to prevent an infinite loop"
+	case err != nil:
+		status = classifyAWSError(err)
+		message = err.Error()
+		if errors.Is(err, context.Canceled) {
+			status = CoveragePartial
+			message = "Collection was canceled before completion: " + err.Error()
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			status = CoveragePartial
+			message = "Collection stopped because the scan deadline expired: " + err.Error()
+		} else if count > 0 {
+			status = CoveragePartial
+		}
+	case count == 0:
+		status = CoverageNoData
+	}
+
+	inv.Coverage = append(inv.Coverage, Coverage{
+		Provider: ProviderAWS, Category: category, Status: status,
+		ResourceCount: count, Message: message,
+		StartedAt: started, CompletedAt: completed,
+		DurationMs: completed.Sub(started).Milliseconds(),
+	})
+}
+
+func (c *AWSCollector) discoverEC2SecurityGroups(ctx context.Context, inv *Inventory, region string) {
+	const category = "ec2_security_groups"
+	started := time.Now().UTC()
+	var token *string
+	seen := make(map[string]struct{})
+	var count int64
+
+	for {
+		if token != nil && strings.TrimSpace(*token) != "" {
+			value := strings.TrimSpace(*token)
+			if _, exists := seen[value]; exists {
+				awsNetworkCoverage(inv, category, started, count, nil, true)
+				return
+			}
+			seen[value] = struct{}{}
+		}
+
+		page, err := c.EC2NetworkClient.DescribeSecurityGroups(ctx, &ec2.DescribeSecurityGroupsInput{NextToken: token})
+		if err != nil {
+			awsNetworkCoverage(inv, category, started, count, err, false)
+			return
+		}
+		if page == nil {
+			awsNetworkCoverage(inv, category, started, count, fmt.Errorf("DescribeSecurityGroups returned an empty response"), false)
+			return
+		}
+
+		for _, group := range page.SecurityGroups {
+			id := aws.ToString(group.GroupId)
+			if strings.TrimSpace(id) == "" {
+				continue
+			}
+			inv.Resources = append(inv.Resources, awsSecurityGroupResource(group, region))
+			count++
+		}
+
+		token = page.NextToken
+		if token == nil || strings.TrimSpace(*token) == "" {
+			break
+		}
+	}
+	awsNetworkCoverage(inv, category, started, count, nil, false)
+}
+
+func awsSecurityGroupResource(group types.SecurityGroup, region string) Resource {
+	normalizePermissions := func(permissions []types.IpPermission) []map[string]any {
+		result := make([]map[string]any, 0, len(permissions))
+		for _, permission := range permissions {
+			ipv4 := make([]string, 0, len(permission.IpRanges))
+			for _, item := range permission.IpRanges {
+				ipv4 = append(ipv4, aws.ToString(item.CidrIp))
+			}
+			ipv6 := make([]string, 0, len(permission.Ipv6Ranges))
+			for _, item := range permission.Ipv6Ranges {
+				ipv6 = append(ipv6, aws.ToString(item.CidrIpv6))
+			}
+			prefixLists := make([]string, 0, len(permission.PrefixListIds))
+			for _, item := range permission.PrefixListIds {
+				prefixLists = append(prefixLists, aws.ToString(item.PrefixListId))
+			}
+			groupPairs := make([]map[string]string, 0, len(permission.UserIdGroupPairs))
+			for _, item := range permission.UserIdGroupPairs {
+				groupPairs = append(groupPairs, map[string]string{
+					"group_id":   aws.ToString(item.GroupId),
+					"group_name": aws.ToString(item.GroupName),
+					"user_id":    aws.ToString(item.UserId),
+					"vpc_id":     aws.ToString(item.VpcId),
+				})
+			}
+			entry := map[string]any{
+				"protocol":                   aws.ToString(permission.IpProtocol),
+				"ipv4_ranges":                ipv4,
+				"ipv6_ranges":                ipv6,
+				"prefix_list_ids":            prefixLists,
+				"referenced_security_groups": groupPairs,
+			}
+			if permission.FromPort != nil {
+				entry["from_port"] = *permission.FromPort
+			}
+			if permission.ToPort != nil {
+				entry["to_port"] = *permission.ToPort
+			}
+			result = append(result, entry)
+		}
+		return result
+	}
+
+	labels := map[string]string{}
+	if name := aws.ToString(group.GroupName); name != "" {
+		labels["name"] = name
+	}
+	return Resource{
+		ID: aws.ToString(group.GroupId), Name: aws.ToString(group.GroupName),
+		Type: "aws.ec2.security_group", Provider: ProviderAWS, Region: region, Labels: labels,
+		Properties: map[string]any{
+			"group_id":      aws.ToString(group.GroupId),
+			"group_name":    aws.ToString(group.GroupName),
+			"description":   aws.ToString(group.Description),
+			"owner_id":      aws.ToString(group.OwnerId),
+			"vpc_id":        aws.ToString(group.VpcId),
+			"ingress_rules": normalizePermissions(group.IpPermissions),
+			"egress_rules":  normalizePermissions(group.IpPermissionsEgress),
+		},
+	}
+}
+
+func (c *AWSCollector) discoverEC2RouteTables(ctx context.Context, inv *Inventory, region string) {
+	const category = "ec2_route_tables"
+	started := time.Now().UTC()
+	var token *string
+	seen := make(map[string]struct{})
+	var count int64
+
+	for {
+		if token != nil && strings.TrimSpace(*token) != "" {
+			value := strings.TrimSpace(*token)
+			if _, exists := seen[value]; exists {
+				awsNetworkCoverage(inv, category, started, count, nil, true)
+				return
+			}
+			seen[value] = struct{}{}
+		}
+
+		page, err := c.EC2NetworkClient.DescribeRouteTables(ctx, &ec2.DescribeRouteTablesInput{NextToken: token})
+		if err != nil {
+			awsNetworkCoverage(inv, category, started, count, err, false)
+			return
+		}
+		if page == nil {
+			awsNetworkCoverage(inv, category, started, count, fmt.Errorf("DescribeRouteTables returned an empty response"), false)
+			return
+		}
+
+		for _, table := range page.RouteTables {
+			id := aws.ToString(table.RouteTableId)
+			if strings.TrimSpace(id) == "" {
+				continue
+			}
+			inv.Resources = append(inv.Resources, awsRouteTableResource(table, region))
+			count++
+		}
+
+		token = page.NextToken
+		if token == nil || strings.TrimSpace(*token) == "" {
+			break
+		}
+	}
+	awsNetworkCoverage(inv, category, started, count, nil, false)
+}
+
+func awsRouteTableResource(table types.RouteTable, region string) Resource {
+	associations := make([]map[string]any, 0, len(table.Associations))
+	for _, association := range table.Associations {
+		state := ""
+		if association.AssociationState != nil {
+			state = string(association.AssociationState.State)
+		}
+		associations = append(associations, map[string]any{
+			"association_id": aws.ToString(association.RouteTableAssociationId),
+			"subnet_id":      aws.ToString(association.SubnetId),
+			"gateway_id":     aws.ToString(association.GatewayId),
+			"main":           aws.ToBool(association.Main),
+			"state":          state,
+		})
+	}
+
+	routes := make([]map[string]any, 0, len(table.Routes))
+	for _, route := range table.Routes {
+		routes = append(routes, map[string]any{
+			"destination_cidr":                aws.ToString(route.DestinationCidrBlock),
+			"destination_ipv6_cidr":           aws.ToString(route.DestinationIpv6CidrBlock),
+			"destination_prefix_list_id":      aws.ToString(route.DestinationPrefixListId),
+			"gateway_id":                      aws.ToString(route.GatewayId),
+			"nat_gateway_id":                  aws.ToString(route.NatGatewayId),
+			"instance_id":                     aws.ToString(route.InstanceId),
+			"network_interface_id":            aws.ToString(route.NetworkInterfaceId),
+			"transit_gateway_id":              aws.ToString(route.TransitGatewayId),
+			"vpc_peering_connection_id":       aws.ToString(route.VpcPeeringConnectionId),
+			"egress_only_internet_gateway_id": aws.ToString(route.EgressOnlyInternetGatewayId),
+			"carrier_gateway_id":              aws.ToString(route.CarrierGatewayId),
+			"local_gateway_id":                aws.ToString(route.LocalGatewayId),
+			"core_network_arn":                aws.ToString(route.CoreNetworkArn),
+			"ip_address":                      aws.ToString(route.IpAddress),
+			"state":                           string(route.State),
+			"origin":                          string(route.Origin),
+		})
+	}
+
+	return Resource{
+		ID: aws.ToString(table.RouteTableId), Name: aws.ToString(table.RouteTableId),
+		Type: "aws.ec2.route_table", Provider: ProviderAWS, Region: region,
+		Properties: map[string]any{
+			"route_table_id": aws.ToString(table.RouteTableId),
+			"vpc_id":         aws.ToString(table.VpcId),
+			"owner_id":       aws.ToString(table.OwnerId),
+			"associations":   associations,
+			"routes":         routes,
+		},
+	}
+}
+
+func (c *AWSCollector) discoverEC2NetworkACLs(ctx context.Context, inv *Inventory, region string) {
+	const category = "ec2_network_acls"
+	started := time.Now().UTC()
+	var token *string
+	seen := make(map[string]struct{})
+	var count int64
+
+	for {
+		if token != nil && strings.TrimSpace(*token) != "" {
+			value := strings.TrimSpace(*token)
+			if _, exists := seen[value]; exists {
+				awsNetworkCoverage(inv, category, started, count, nil, true)
+				return
+			}
+			seen[value] = struct{}{}
+		}
+
+		page, err := c.EC2NetworkClient.DescribeNetworkAcls(ctx, &ec2.DescribeNetworkAclsInput{NextToken: token})
+		if err != nil {
+			awsNetworkCoverage(inv, category, started, count, err, false)
+			return
+		}
+		if page == nil {
+			awsNetworkCoverage(inv, category, started, count, fmt.Errorf("DescribeNetworkAcls returned an empty response"), false)
+			return
+		}
+
+		for _, acl := range page.NetworkAcls {
+			id := aws.ToString(acl.NetworkAclId)
+			if strings.TrimSpace(id) == "" {
+				continue
+			}
+			inv.Resources = append(inv.Resources, awsNetworkACLResource(acl, region))
+			count++
+		}
+
+		token = page.NextToken
+		if token == nil || strings.TrimSpace(*token) == "" {
+			break
+		}
+	}
+	awsNetworkCoverage(inv, category, started, count, nil, false)
+}
+
+func (c *AWSCollector) discoverEC2Subnets(ctx context.Context, inv *Inventory, region string) {
+	const category = "ec2_subnets"
+	started := time.Now().UTC()
+	var token *string
+	seen := make(map[string]struct{})
+	var count int64
+
+	for {
+		if token != nil && strings.TrimSpace(*token) != "" {
+			value := strings.TrimSpace(*token)
+			if _, exists := seen[value]; exists {
+				awsNetworkCoverage(inv, category, started, count, nil, true)
+				return
+			}
+			seen[value] = struct{}{}
+		}
+
+		page, err := c.EC2NetworkClient.DescribeSubnets(ctx, &ec2.DescribeSubnetsInput{NextToken: token})
+		if err != nil {
+			awsNetworkCoverage(inv, category, started, count, err, false)
+			return
+		}
+		if page == nil {
+			awsNetworkCoverage(inv, category, started, count, fmt.Errorf("DescribeSubnets returned an empty response"), false)
+			return
+		}
+
+		for _, subnet := range page.Subnets {
+			id := aws.ToString(subnet.SubnetId)
+			if strings.TrimSpace(id) == "" {
+				continue
+			}
+			inv.Resources = append(inv.Resources, awsSubnetResource(subnet, region))
+			count++
+		}
+
+		token = page.NextToken
+		if token == nil || strings.TrimSpace(*token) == "" {
+			break
+		}
+	}
+
+	awsNetworkCoverage(inv, category, started, count, nil, false)
+}
+
+func awsSubnetResource(subnet types.Subnet, region string) Resource {
+	ipv6Associations := make([]map[string]string, 0, len(subnet.Ipv6CidrBlockAssociationSet))
+	for _, association := range subnet.Ipv6CidrBlockAssociationSet {
+		state := ""
+		if association.Ipv6CidrBlockState != nil {
+			state = string(association.Ipv6CidrBlockState.State)
+		}
+		ipv6Associations = append(ipv6Associations, map[string]string{
+			"ipv6_cidr_block": aws.ToString(association.Ipv6CidrBlock),
+			"state":           state,
+		})
+	}
+
+	return Resource{
+		ID: aws.ToString(subnet.SubnetId), Name: aws.ToString(subnet.SubnetId),
+		Type: "aws.ec2.subnet", Provider: ProviderAWS, Region: region,
+		Properties: map[string]any{
+			"subnet_id":                    aws.ToString(subnet.SubnetId),
+			"vpc_id":                       aws.ToString(subnet.VpcId),
+			"cidr_block":                   aws.ToString(subnet.CidrBlock),
+			"ipv6_cidr_block_associations": ipv6Associations,
+			"availability_zone":            aws.ToString(subnet.AvailabilityZone),
+			"availability_zone_id":         aws.ToString(subnet.AvailabilityZoneId),
+			"state":                        string(subnet.State),
+			"map_public_ip_on_launch":      aws.ToBool(subnet.MapPublicIpOnLaunch),
+			"default_for_az":               aws.ToBool(subnet.DefaultForAz),
+			"owner_id":                     aws.ToString(subnet.OwnerId),
+			"available_ip_address_count":   aws.ToInt32(subnet.AvailableIpAddressCount),
+		},
+	}
+}
+
+func awsNetworkACLResource(acl types.NetworkAcl, region string) Resource {
+	associations := make([]map[string]string, 0, len(acl.Associations))
+	for _, association := range acl.Associations {
+		associations = append(associations, map[string]string{
+			"association_id": aws.ToString(association.NetworkAclAssociationId),
+			"subnet_id":      aws.ToString(association.SubnetId),
+		})
+	}
+
+	entries := make([]map[string]any, 0, len(acl.Entries))
+	for _, entry := range acl.Entries {
+		item := map[string]any{
+			"rule_number": aws.ToInt32(entry.RuleNumber),
+			"protocol":    aws.ToString(entry.Protocol),
+			"rule_action": string(entry.RuleAction),
+			"egress":      aws.ToBool(entry.Egress),
+			"ipv4_cidr":   aws.ToString(entry.CidrBlock),
+			"ipv6_cidr":   aws.ToString(entry.Ipv6CidrBlock),
+		}
+		if entry.PortRange != nil {
+			item["port_range"] = map[string]int32{
+				"from": aws.ToInt32(entry.PortRange.From),
+				"to":   aws.ToInt32(entry.PortRange.To),
+			}
+		}
+		if entry.IcmpTypeCode != nil {
+			item["icmp_type_code"] = map[string]int32{
+				"type": aws.ToInt32(entry.IcmpTypeCode.Type),
+				"code": aws.ToInt32(entry.IcmpTypeCode.Code),
+			}
+		}
+		entries = append(entries, item)
+	}
+
+	return Resource{
+		ID: aws.ToString(acl.NetworkAclId), Name: aws.ToString(acl.NetworkAclId),
+		Type: "aws.ec2.network_acl", Provider: ProviderAWS, Region: region,
+		Properties: map[string]any{
+			"network_acl_id": aws.ToString(acl.NetworkAclId),
+			"vpc_id":         aws.ToString(acl.VpcId),
+			"owner_id":       aws.ToString(acl.OwnerId),
+			"is_default":     aws.ToBool(acl.IsDefault),
+			"associations":   associations,
+			"entries":        entries,
+		},
+	}
 }
 
 // discoverOrganizations records optional AWS Organizations discovery coverage.
