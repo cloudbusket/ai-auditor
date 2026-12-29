@@ -1,6 +1,9 @@
 package checks
 
 import (
+	"net/netip"
+	"reflect"
+	"sort"
 	"testing"
 
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/cloud"
@@ -210,4 +213,1171 @@ func TestRunAWSChecksNilReport(t *testing.T) {
 	}
 
 	RunAWSChecks(nil, inv)
+}
+func awsRouteTableResourceForTest(
+	id, vpcID string,
+	associations []map[string]any,
+) cloud.Resource {
+	return cloud.Resource{
+		ID:       id,
+		Type:     "aws.ec2.route_table",
+		Provider: cloud.ProviderAWS,
+		Properties: map[string]any{
+			"vpc_id":       vpcID,
+			"associations": associations,
+		},
+	}
+}
+
+func awsRouteTableCoverageInventory() cloud.Inventory {
+	return cloud.Inventory{
+		Provider: cloud.ProviderAWS,
+		Coverage: []cloud.Coverage{
+			{
+				Provider: cloud.ProviderAWS,
+				Category: "ec2_route_tables",
+				Status:   cloud.CoverageCompleted,
+			},
+		},
+	}
+}
+
+func TestResolveAWSEffectiveRouteTable(t *testing.T) {
+	tests := []struct {
+		name      string
+		resources []cloud.Resource
+		vpcID     string
+		subnetID  string
+		coverage  cloud.CoverageStatus
+		wantID    string
+		wantFound bool
+	}{
+		{
+			name: "explicit subnet association",
+			resources: []cloud.Resource{
+				awsRouteTableResourceForTest("rtb-explicit", "vpc-1",
+					[]map[string]any{
+						{"subnet_id": "subnet-1", "main": false, "state": "associated"},
+					}),
+				awsRouteTableResourceForTest("rtb-main", "vpc-1",
+					[]map[string]any{
+						{"subnet_id": "", "main": true, "state": "associated"},
+					}),
+			},
+			vpcID:     "vpc-1",
+			subnetID:  "subnet-1",
+			coverage:  cloud.CoverageCompleted,
+			wantID:    "rtb-explicit",
+			wantFound: true,
+		},
+		{
+			name: "valid explicit association takes precedence over pending main association",
+			resources: []cloud.Resource{
+				awsRouteTableResourceForTest("rtb-explicit", "vpc-1",
+					[]map[string]any{
+						{"subnet_id": "subnet-1", "main": false, "state": "associated"},
+					}),
+				awsRouteTableResourceForTest("rtb-main", "vpc-1",
+					[]map[string]any{
+						{"subnet_id": "", "main": true, "state": "associating"},
+					}),
+			},
+			vpcID:     "vpc-1",
+			subnetID:  "subnet-1",
+			coverage:  cloud.CoverageCompleted,
+			wantID:    "rtb-explicit",
+			wantFound: true,
+		},
+
+		{
+			name: "main table fallback",
+			resources: []cloud.Resource{
+				awsRouteTableResourceForTest("rtb-main", "vpc-1",
+					[]map[string]any{
+						{"subnet_id": "", "main": true, "state": "associated"},
+					}),
+			},
+			vpcID:     "vpc-1",
+			subnetID:  "subnet-1",
+			coverage:  cloud.CoverageCompleted,
+			wantID:    "rtb-main",
+			wantFound: true,
+		},
+		{
+			name: "pending explicit association",
+			resources: []cloud.Resource{
+				awsRouteTableResourceForTest("rtb-pending", "vpc-1",
+					[]map[string]any{
+						{"subnet_id": "subnet-1", "main": false, "state": "associating"},
+					}),
+				awsRouteTableResourceForTest("rtb-main", "vpc-1",
+					[]map[string]any{
+						{"subnet_id": "", "main": true, "state": "associated"},
+					}),
+			},
+			vpcID:     "vpc-1",
+			subnetID:  "subnet-1",
+			coverage:  cloud.CoverageCompleted,
+			wantFound: false,
+		},
+		{
+			name: "ambiguous explicit associations",
+			resources: []cloud.Resource{
+				awsRouteTableResourceForTest("rtb-a", "vpc-1",
+					[]map[string]any{
+						{"subnet_id": "subnet-1", "main": false, "state": "associated"},
+					}),
+				awsRouteTableResourceForTest("rtb-b", "vpc-1",
+					[]map[string]any{
+						{"subnet_id": "subnet-1", "main": false, "state": "associated"},
+					}),
+			},
+			vpcID:     "vpc-1",
+			subnetID:  "subnet-1",
+			coverage:  cloud.CoverageCompleted,
+			wantFound: false,
+		},
+		{
+			name: "ambiguous main associations",
+			resources: []cloud.Resource{
+				awsRouteTableResourceForTest("rtb-a", "vpc-1",
+					[]map[string]any{
+						{"subnet_id": "", "main": true, "state": "associated"},
+					}),
+				awsRouteTableResourceForTest("rtb-b", "vpc-1",
+					[]map[string]any{
+						{"subnet_id": "", "main": true, "state": "associated"},
+					}),
+			},
+			vpcID:     "vpc-1",
+			subnetID:  "subnet-1",
+			coverage:  cloud.CoverageCompleted,
+			wantFound: false,
+		},
+		{
+			name: "incomplete coverage",
+			resources: []cloud.Resource{
+				awsRouteTableResourceForTest("rtb-main", "vpc-1",
+					[]map[string]any{
+						{"subnet_id": "", "main": true, "state": "associated"},
+					}),
+			},
+			vpcID:     "vpc-1",
+			subnetID:  "subnet-1",
+			coverage:  cloud.CoveragePartial,
+			wantFound: false,
+		},
+		{
+			name: "different VPC",
+			resources: []cloud.Resource{
+				awsRouteTableResourceForTest("rtb-main", "vpc-2",
+					[]map[string]any{
+						{"subnet_id": "", "main": true, "state": "associated"},
+					}),
+			},
+			vpcID:     "vpc-1",
+			subnetID:  "subnet-1",
+			coverage:  cloud.CoverageCompleted,
+			wantFound: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inv := awsRouteTableCoverageInventory()
+			inv.Coverage[0].Status = tt.coverage
+			inv.Resources = tt.resources
+
+			got, found := resolveAWSEffectiveRouteTable(
+				inv, tt.vpcID, tt.subnetID,
+			)
+
+			if found != tt.wantFound {
+				t.Fatalf("found = %v, want %v", found, tt.wantFound)
+			}
+			if found && got.ID != tt.wantID {
+				t.Errorf("route table ID = %q, want %q", got.ID, tt.wantID)
+			}
+		})
+	}
+}
+func TestAWSRouteTableHasActiveInternetGatewayRoute(t *testing.T) {
+	tests := []struct {
+		name     string
+		resource cloud.Resource
+		want     bool
+	}{
+		{
+			name: "active default route to internet gateway",
+			resource: cloud.Resource{
+				Type:     "aws.ec2.route_table",
+				Provider: cloud.ProviderAWS,
+				Properties: map[string]any{
+					"routes": []map[string]any{
+						{
+							"destination_cidr": "0.0.0.0/0",
+							"gateway_id":       "igw-12345678",
+							"state":            "active",
+						},
+					},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "blackhole route",
+			resource: cloud.Resource{
+				Type:     "aws.ec2.route_table",
+				Provider: cloud.ProviderAWS,
+				Properties: map[string]any{
+					"routes": []map[string]any{
+						{
+							"destination_cidr": "0.0.0.0/0",
+							"gateway_id":       "igw-12345678",
+							"state":            "blackhole",
+						},
+					},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "default route to NAT gateway",
+			resource: cloud.Resource{
+				Type:     "aws.ec2.route_table",
+				Provider: cloud.ProviderAWS,
+				Properties: map[string]any{
+					"routes": []map[string]any{
+						{
+							"destination_cidr": "0.0.0.0/0",
+							"nat_gateway_id":   "nat-12345678",
+							"state":            "active",
+						},
+					},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "non-default route to internet gateway",
+			resource: cloud.Resource{
+				Type:     "aws.ec2.route_table",
+				Provider: cloud.ProviderAWS,
+				Properties: map[string]any{
+					"routes": []map[string]any{
+						{
+							"destination_cidr": "10.0.0.0/16",
+							"gateway_id":       "igw-12345678",
+							"state":            "active",
+						},
+					},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "missing route data",
+			resource: cloud.Resource{
+				Type:       "aws.ec2.route_table",
+				Provider:   cloud.ProviderAWS,
+				Properties: map[string]any{},
+			},
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := awsRouteTableHasActiveInternetGatewayRoute(tt.resource); got != tt.want {
+				t.Errorf("awsRouteTableHasActiveInternetGatewayRoute() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+func TestFindAWSUnrestrictedSSHGroups(t *testing.T) {
+	tests := []struct {
+		name       string
+		rules      []map[string]any
+		wantGroups []string
+		wantKnown  bool
+	}{
+		{
+			name: "unrestricted TCP SSH",
+			rules: []map[string]any{
+				{
+					"protocol":    "tcp",
+					"from_port":   int32(22),
+					"to_port":     int32(22),
+					"ipv4_ranges": []string{"0.0.0.0/0"},
+				},
+			},
+			wantGroups: []string{"sg-123"},
+			wantKnown:  true,
+		},
+		{
+			name: "SSH restricted to private network",
+			rules: []map[string]any{
+				{
+					"protocol":    "tcp",
+					"from_port":   int32(22),
+					"to_port":     int32(22),
+					"ipv4_ranges": []string{"10.0.0.0/8"},
+				},
+			},
+			wantKnown: true,
+		},
+		{
+			name: "TCP rule does not include SSH",
+			rules: []map[string]any{
+				{
+					"protocol":    "tcp",
+					"from_port":   int32(80),
+					"to_port":     int32(80),
+					"ipv4_ranges": []string{"0.0.0.0/0"},
+				},
+			},
+			wantKnown: true,
+		},
+		{
+			name: "all protocols unrestricted",
+			rules: []map[string]any{
+				{
+					"protocol":    "-1",
+					"ipv4_ranges": []string{"0.0.0.0/0"},
+				},
+			},
+			wantGroups: []string{"sg-123"},
+			wantKnown:  true,
+		},
+		{
+			name:      "no ingress rules",
+			rules:     []map[string]any{},
+			wantKnown: true,
+		},
+		{
+			name: "missing TCP port data",
+			rules: []map[string]any{
+				{
+					"protocol":    "tcp",
+					"ipv4_ranges": []string{"0.0.0.0/0"},
+				},
+			},
+			wantKnown: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inv := cloud.Inventory{
+				Provider: cloud.ProviderAWS,
+				Coverage: []cloud.Coverage{
+					{
+						Provider: cloud.ProviderAWS,
+						Category: "ec2_security_groups",
+						Status:   cloud.CoverageCompleted,
+					},
+				},
+				Resources: []cloud.Resource{
+					{
+						ID:       "sg-123",
+						Type:     "aws.ec2.security_group",
+						Provider: cloud.ProviderAWS,
+						Properties: map[string]any{
+							"group_id":      "sg-123",
+							"ingress_rules": tt.rules,
+						},
+					},
+				},
+			}
+
+			instance := cloud.Resource{
+				Properties: map[string]any{
+					"security_groups": []map[string]string{
+						{"id": "sg-123", "name": "web"},
+					},
+				},
+			}
+
+			got, known := findAWSUnrestrictedSSHGroups(inv, instance)
+
+			if known != tt.wantKnown {
+				t.Fatalf("known = %v, want %v", known, tt.wantKnown)
+			}
+
+			if !known {
+				return
+			}
+
+			if len(got) != len(tt.wantGroups) {
+				t.Fatalf("groups = %v, want %v", got, tt.wantGroups)
+			}
+
+			for i := range got {
+				if got[i] != tt.wantGroups[i] {
+					t.Errorf("groups = %v, want %v", got, tt.wantGroups)
+					break
+				}
+			}
+		})
+	}
+}
+
+func TestFindAWSUnrestrictedSSHGroupsRequiresCompleteEvidence(t *testing.T) {
+	instance := cloud.Resource{
+		Properties: map[string]any{
+			"security_groups": []map[string]string{
+				{"id": "sg-123", "name": "web"},
+			},
+		},
+	}
+
+	tests := []struct {
+		name      string
+		coverage  cloud.CoverageStatus
+		resources []cloud.Resource
+	}{
+		{
+			name:     "partial coverage",
+			coverage: cloud.CoveragePartial,
+		},
+		{
+			name:     "missing attached group",
+			coverage: cloud.CoverageCompleted,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inv := cloud.Inventory{
+				Provider: cloud.ProviderAWS,
+				Coverage: []cloud.Coverage{
+					{
+						Provider: cloud.ProviderAWS,
+						Category: "ec2_security_groups",
+						Status:   tt.coverage,
+					},
+				},
+				Resources: tt.resources,
+			}
+
+			groups, known := findAWSUnrestrictedSSHGroups(inv, instance)
+
+			if known {
+				t.Fatalf("expected unknown evidence, got groups %v", groups)
+			}
+		})
+	}
+}
+func TestResolveAWSNetworkACL(t *testing.T) {
+	tests := []struct {
+		name         string
+		coverage     cloud.CoverageStatus
+		associations [][]map[string]string
+		wantKnown    bool
+		wantID       string
+	}{
+		{
+			name:     "unique subnet association",
+			coverage: cloud.CoverageCompleted,
+			associations: [][]map[string]string{
+				{{"subnet_id": "subnet-123"}},
+			},
+			wantKnown: true,
+			wantID:    "acl-123",
+		},
+		{
+			name:     "no matching association",
+			coverage: cloud.CoverageCompleted,
+			associations: [][]map[string]string{
+				{{"subnet_id": "subnet-other"}},
+			},
+		},
+		{
+			name:     "ambiguous associations",
+			coverage: cloud.CoverageCompleted,
+			associations: [][]map[string]string{
+				{{"subnet_id": "subnet-123"}},
+				{{"subnet_id": "subnet-123"}},
+			},
+		},
+		{
+			name:     "incomplete coverage",
+			coverage: cloud.CoveragePartial,
+			associations: [][]map[string]string{
+				{{"subnet_id": "subnet-123"}},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inv := cloud.Inventory{
+				Provider: cloud.ProviderAWS,
+				Coverage: []cloud.Coverage{
+					{
+						Provider: cloud.ProviderAWS,
+						Category: "ec2_network_acls",
+						Status:   tt.coverage,
+					},
+				},
+			}
+
+			for i, associations := range tt.associations {
+				inv.Resources = append(inv.Resources, cloud.Resource{
+					ID:       []string{"acl-123", "acl-456"}[i],
+					Type:     "aws.ec2.network_acl",
+					Provider: cloud.ProviderAWS,
+					Properties: map[string]any{
+						"associations": associations,
+					},
+				})
+			}
+
+			got, known := resolveAWSNetworkACL(inv, "subnet-123")
+			if known != tt.wantKnown {
+				t.Fatalf("known = %v, want %v", known, tt.wantKnown)
+			}
+			if known && got.ID != tt.wantID {
+				t.Errorf("ACL ID = %q, want %q", got.ID, tt.wantID)
+			}
+		})
+	}
+}
+func TestAWSNetworkACLAllowsIPv4TCPRange(t *testing.T) {
+	rule := func(number int32, protocol, action, cidr string, egress bool, from, to int32) map[string]any {
+		entry := map[string]any{
+			"rule_number": number,
+			"protocol":    protocol,
+			"rule_action": action,
+			"egress":      egress,
+			"ipv4_cidr":   cidr,
+			"ipv6_cidr":   "",
+		}
+		if protocol == "6" || protocol == "tcp" {
+			entry["port_range"] = map[string]int32{
+				"from": from,
+				"to":   to,
+			}
+		}
+		return entry
+	}
+
+	tests := []struct {
+		name      string
+		entries   []map[string]any
+		egress    bool
+		from      int32
+		to        int32
+		wantAllow bool
+		wantKnown bool
+	}{
+		{
+			name: "unrestricted inbound SSH allowed",
+			entries: []map[string]any{
+				rule(100, "6", "allow", "0.0.0.0/0", false, 22, 22),
+			},
+			from: 22, to: 22, wantAllow: true, wantKnown: true,
+		},
+		{
+			name: "earlier narrow deny blocks unrestricted SSH",
+			entries: []map[string]any{
+				rule(90, "6", "deny", "10.0.0.0/8", false, 22, 22),
+				rule(100, "6", "allow", "0.0.0.0/0", false, 22, 22),
+			},
+			from: 22, to: 22, wantAllow: false, wantKnown: true,
+		},
+		{
+			name: "earlier universal deny blocks SSH",
+			entries: []map[string]any{
+				rule(90, "6", "deny", "0.0.0.0/0", false, 22, 22),
+				rule(100, "6", "allow", "0.0.0.0/0", false, 22, 22),
+			},
+			from: 22, to: 22, wantAllow: false, wantKnown: true,
+		},
+		{
+			name: "narrow allow does not prove unrestricted access",
+			entries: []map[string]any{
+				rule(90, "6", "allow", "10.0.0.0/8", false, 22, 22),
+			},
+			from: 22, to: 22, wantAllow: false, wantKnown: true,
+		},
+		{
+			name: "earlier unrelated port deny does not block SSH",
+			entries: []map[string]any{
+				rule(90, "6", "deny", "0.0.0.0/0", false, 80, 80),
+				rule(100, "6", "allow", "0.0.0.0/0", false, 22, 22),
+			},
+			from: 22, to: 22, wantAllow: true, wantKnown: true,
+		},
+		{
+			name: "all protocols allow requested range",
+			entries: []map[string]any{
+				rule(100, "-1", "allow", "0.0.0.0/0", false, 0, 0),
+			},
+			from: 1024, to: 65535, wantAllow: true, wantKnown: true,
+		},
+		{
+			name: "outbound direction evaluated independently",
+			entries: []map[string]any{
+				rule(100, "6", "allow", "0.0.0.0/0", true, 1024, 65535),
+			},
+			egress: true, from: 1024, to: 65535,
+			wantAllow: true, wantKnown: true,
+		},
+		{
+			name:    "missing entries is unknown",
+			entries: nil,
+			from:    22, to: 22, wantAllow: false, wantKnown: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			properties := map[string]any{}
+			if tt.entries != nil {
+				properties["entries"] = tt.entries
+			}
+
+			resource := cloud.Resource{
+				ID:         "acl-test",
+				Type:       "aws.ec2.network_acl",
+				Provider:   cloud.ProviderAWS,
+				Properties: properties,
+			}
+
+			gotAllow, gotKnown := awsNetworkACLAllowsIPv4TCPRange(
+				resource, tt.egress, tt.from, tt.to,
+			)
+
+			if gotAllow != tt.wantAllow || gotKnown != tt.wantKnown {
+				t.Fatalf(
+					"got (allowed=%v, known=%v), want (allowed=%v, known=%v)",
+					gotAllow, gotKnown, tt.wantAllow, tt.wantKnown,
+				)
+			}
+		})
+	}
+}
+func TestSubtractAWSIPv4Prefix(t *testing.T) {
+	tests := []struct {
+		name       string
+		source     string
+		cut        string
+		wantCount  int
+		wantRemain []string
+	}{
+		{
+			name:       "subtract one quarter",
+			source:     "10.0.0.0/24",
+			cut:        "10.0.0.0/26",
+			wantCount:  2,
+			wantRemain: []string{"10.0.0.64/26", "10.0.0.128/25"},
+		},
+		{
+			name:       "subtract middle quarter",
+			source:     "10.0.0.0/24",
+			cut:        "10.0.0.64/26",
+			wantCount:  2,
+			wantRemain: []string{"10.0.0.0/26", "10.0.0.128/25"},
+		},
+		{
+			name:      "subtract entire range",
+			source:    "10.0.0.0/24",
+			cut:       "10.0.0.0/24",
+			wantCount: 0,
+		},
+		{
+			name:       "non overlapping prefixes",
+			source:     "10.0.0.0/24",
+			cut:        "10.0.1.0/24",
+			wantCount:  1,
+			wantRemain: []string{"10.0.0.0/24"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			source := netip.MustParsePrefix(tt.source)
+			cut := netip.MustParsePrefix(tt.cut)
+
+			got := subtractAWSIPv4Prefix(source, cut)
+			if len(got) != tt.wantCount {
+				t.Fatalf("got %d prefixes, want %d: %v",
+					len(got), tt.wantCount, got)
+			}
+
+			var gotStrings []string
+			if len(got) > 0 {
+				gotStrings = make([]string, len(got))
+			}
+			for i, prefix := range got {
+				gotStrings[i] = prefix.String()
+			}
+			sort.Strings(gotStrings)
+			sort.Strings(tt.wantRemain)
+
+			if !reflect.DeepEqual(gotStrings, tt.wantRemain) {
+				t.Fatalf("got %v, want %v", gotStrings, tt.wantRemain)
+			}
+		})
+	}
+}
+func TestAWSNetworkACLDefaultDenyRule(t *testing.T) {
+	resource := cloud.Resource{
+		Provider: cloud.ProviderAWS,
+		Type:     "aws.ec2.network_acl",
+		Properties: map[string]any{
+			"entries": []map[string]any{
+				{
+					"rule_number": int32(100),
+					"protocol":    "6",
+					"rule_action": "allow",
+					"egress":      false,
+					"ipv4_cidr":   "10.0.0.0/8",
+					"port_range": map[string]int32{
+						"from": 22,
+						"to":   22,
+					},
+				},
+				{
+					"rule_number": int32(32767),
+					"protocol":    "-1",
+					"rule_action": "deny",
+					"egress":      false,
+					"ipv4_cidr":   "0.0.0.0/0",
+				},
+			},
+		},
+	}
+
+	allowed, known := awsNetworkACLAllowsIPv4TCPRange(
+		resource, false, 22, 22,
+	)
+
+	if !known {
+		t.Fatal("expected NACL evaluation to be known")
+	}
+	if allowed {
+		t.Fatal("expected default deny to block sources outside the earlier allow rule")
+	}
+}
+func TestResolveAWSInstanceSubnet(t *testing.T) {
+	tests := []struct {
+		name      string
+		coverage  cloud.CoverageStatus
+		resources []cloud.Resource
+		wantKnown bool
+	}{
+		{
+			name:     "available subnet in matching VPC",
+			coverage: cloud.CoverageCompleted,
+			resources: []cloud.Resource{{
+				ID:       "subnet-123",
+				Type:     "aws.ec2.subnet",
+				Provider: cloud.ProviderAWS,
+				Properties: map[string]any{
+					"subnet_id": "subnet-123",
+					"vpc_id":    "vpc-123",
+					"state":     "available",
+				},
+			}},
+			wantKnown: true,
+		},
+		{
+			name:     "subnet belongs to another VPC",
+			coverage: cloud.CoverageCompleted,
+			resources: []cloud.Resource{{
+				ID:       "subnet-123",
+				Type:     "aws.ec2.subnet",
+				Provider: cloud.ProviderAWS,
+				Properties: map[string]any{
+					"subnet_id": "subnet-123",
+					"vpc_id":    "vpc-other",
+					"state":     "available",
+				},
+			}},
+		},
+		{
+			name:     "subnet not available",
+			coverage: cloud.CoverageCompleted,
+			resources: []cloud.Resource{{
+				ID:       "subnet-123",
+				Type:     "aws.ec2.subnet",
+				Provider: cloud.ProviderAWS,
+				Properties: map[string]any{
+					"subnet_id": "subnet-123",
+					"vpc_id":    "vpc-123",
+					"state":     "pending",
+				},
+			}},
+		},
+		{
+			name:     "duplicate subnet identity",
+			coverage: cloud.CoverageCompleted,
+			resources: []cloud.Resource{
+				{
+					ID:       "subnet-123",
+					Type:     "aws.ec2.subnet",
+					Provider: cloud.ProviderAWS,
+					Properties: map[string]any{
+						"subnet_id": "subnet-123",
+						"vpc_id":    "vpc-123",
+						"state":     "available",
+					},
+				},
+				{
+					ID:       "subnet-123",
+					Type:     "aws.ec2.subnet",
+					Provider: cloud.ProviderAWS,
+					Properties: map[string]any{
+						"subnet_id": "subnet-123",
+						"vpc_id":    "vpc-123",
+						"state":     "available",
+					},
+				},
+			},
+		},
+		{
+			name:     "incomplete subnet coverage",
+			coverage: cloud.CoveragePartial,
+		},
+		{
+			name:     "missing subnet",
+			coverage: cloud.CoverageCompleted,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inv := cloud.Inventory{
+				Provider: cloud.ProviderAWS,
+				Coverage: []cloud.Coverage{{
+					Provider: cloud.ProviderAWS,
+					Category: "ec2_subnets",
+					Status:   tt.coverage,
+				}},
+				Resources: tt.resources,
+			}
+
+			_, known := resolveAWSInstanceSubnet(
+				inv, "vpc-123", "subnet-123",
+			)
+			if known != tt.wantKnown {
+				t.Fatalf("known = %v, want %v", known, tt.wantKnown)
+			}
+		})
+	}
+}
+
+func awsPublicSSHTestInventory() cloud.Inventory {
+	inv := cloud.Inventory{
+		Provider:  cloud.ProviderAWS,
+		AccountID: "123456789012",
+		Coverage: []cloud.Coverage{
+			{Provider: cloud.ProviderAWS, Category: "ec2_instances", Status: cloud.CoverageCompleted},
+			{Provider: cloud.ProviderAWS, Category: "ec2_subnets", Status: cloud.CoverageCompleted},
+			{Provider: cloud.ProviderAWS, Category: "ec2_route_tables", Status: cloud.CoverageCompleted},
+			{Provider: cloud.ProviderAWS, Category: "ec2_security_groups", Status: cloud.CoverageCompleted},
+			{Provider: cloud.ProviderAWS, Category: "ec2_network_acls", Status: cloud.CoverageCompleted},
+		},
+		Resources: []cloud.Resource{
+			{
+				ID: "i-0123456789abcdef0", Name: "ssh-test", Type: "aws.ec2.instance",
+				Provider: cloud.ProviderAWS, Region: "ap-southeast-2",
+				Properties: map[string]any{
+					"instance_id": "i-0123456789abcdef0",
+					"state":       "running",
+					"public_ip":   "203.0.113.10",
+					"vpc_id":      "vpc-123",
+					"subnet_id":   "subnet-123",
+					"security_groups": []map[string]string{
+						{"id": "sg-123", "name": "ssh-open"},
+					},
+				},
+			},
+			{
+				ID: "subnet-123", Type: "aws.ec2.subnet", Provider: cloud.ProviderAWS,
+				Properties: map[string]any{
+					"subnet_id": "subnet-123",
+					"vpc_id":    "vpc-123",
+					"state":     "available",
+				},
+			},
+			{
+				ID: "rtb-123", Type: "aws.ec2.route_table", Provider: cloud.ProviderAWS,
+				Properties: map[string]any{
+					"vpc_id": "vpc-123",
+					"associations": []map[string]any{
+						{"subnet_id": "", "main": true, "state": "associated"},
+					},
+					"routes": []map[string]any{
+						{"destination_cidr": "0.0.0.0/0", "gateway_id": "igw-123", "state": "active"},
+					},
+				},
+			},
+			{
+				ID: "sg-123", Type: "aws.ec2.security_group", Provider: cloud.ProviderAWS,
+				Properties: map[string]any{
+					"group_id": "sg-123",
+					"ingress_rules": []map[string]any{
+						{
+							"protocol":    "tcp",
+							"from_port":   int32(22),
+							"to_port":     int32(22),
+							"ipv4_ranges": []string{"0.0.0.0/0"},
+						},
+					},
+				},
+			},
+			{
+				ID: "acl-123", Type: "aws.ec2.network_acl", Provider: cloud.ProviderAWS,
+				Properties: map[string]any{
+					"associations": []map[string]string{
+						{"association_id": "aclassoc-123", "subnet_id": "subnet-123"},
+					},
+					"entries": []map[string]any{
+						{
+							"rule_number": int32(100),
+							"protocol":    "6",
+							"rule_action": "allow",
+							"egress":      false,
+							"ipv4_cidr":   "0.0.0.0/0",
+							"port_range":  map[string]int32{"from": 22, "to": 22},
+						},
+						{
+							"rule_number": int32(100),
+							"protocol":    "6",
+							"rule_action": "allow",
+							"egress":      true,
+							"ipv4_cidr":   "0.0.0.0/0",
+							"port_range":  map[string]int32{"from": 1024, "to": 65535},
+						},
+					},
+				},
+			},
+		},
+	}
+	return inv
+}
+
+func countAWSFinding(report Report, id string) int {
+	count := 0
+	for _, finding := range report.Findings {
+		if finding.ID == id {
+			count++
+		}
+	}
+	return count
+}
+
+func TestRunAWSPublicSSHPath(t *testing.T) {
+	inv := awsPublicSSHTestInventory()
+	report := NewReport()
+
+	RunAWSChecks(&report, inv)
+
+	if got := countAWSFinding(report, "AWS002"); got != 1 {
+		t.Fatalf("expected one AWS002 finding, got %d; findings: %+v", got, report.Findings)
+	}
+
+	var finding *Finding
+	for i := range report.Findings {
+		if report.Findings[i].ID == "AWS002" {
+			finding = &report.Findings[i]
+			break
+		}
+	}
+
+	if finding == nil {
+		t.Fatal("AWS002 finding not found")
+	}
+	if finding.Status != StatusWarning {
+		t.Errorf("expected warning status, got %q", finding.Status)
+	}
+	if finding.Severity != "high" {
+		t.Errorf("expected high severity, got %q", finding.Severity)
+	}
+	if finding.Evidence["host_firewall_assessed"] != false {
+		t.Errorf("expected host firewall to be explicitly unassessed, got %v", finding.Evidence["host_firewall_assessed"])
+	}
+	if finding.Evidence["ssh_service_assessed"] != false {
+		t.Errorf("expected SSH service to be explicitly unassessed, got %v", finding.Evidence["ssh_service_assessed"])
+	}
+	if finding.Evidence["network_acl_id"] != "acl-123" {
+		t.Errorf("unexpected NACL evidence: %v", finding.Evidence["network_acl_id"])
+	}
+
+	securityGroups, ok := finding.Evidence["security_groups_allowing_ssh"].([]string)
+	if !ok || len(securityGroups) != 1 || securityGroups[0] != "sg-123" {
+		t.Errorf("unexpected security groups allowing SSH: %#v", finding.Evidence["security_groups_allowing_ssh"])
+	}
+
+	sgRules, ok := finding.Evidence["security_group_rules"].([]map[string]any)
+	if !ok || len(sgRules) == 0 {
+		t.Fatalf("expected security-group rule evidence, got %#v", finding.Evidence["security_group_rules"])
+	}
+	if sgRules[0]["security_group_id"] != "sg-123" ||
+		sgRules[0]["source_ipv4_cidr"] != "0.0.0.0/0" {
+		t.Errorf("unexpected security-group rule proof: %#v", sgRules[0])
+	}
+
+	ingressRules, ok := finding.Evidence["network_acl_ingress_rules"].([]map[string]any)
+	if !ok || len(ingressRules) == 0 {
+		t.Fatalf("expected NACL ingress rule evidence, got %#v", finding.Evidence["network_acl_ingress_rules"])
+	}
+	if ingressRules[0]["action"] != "allow" ||
+		ingressRules[0]["egress"] != false ||
+		ingressRules[0]["ipv4_cidr"] != "0.0.0.0/0" ||
+		ingressRules[0]["matched_port_from"] != int32(22) ||
+		ingressRules[0]["matched_port_to"] != int32(22) {
+		t.Errorf("unexpected NACL ingress proof: %#v", ingressRules[0])
+	}
+
+	egressRules, ok := finding.Evidence["network_acl_egress_rules"].([]map[string]any)
+	if !ok || len(egressRules) == 0 {
+		t.Fatalf("expected NACL egress rule evidence, got %#v", finding.Evidence["network_acl_egress_rules"])
+	}
+	if egressRules[0]["action"] != "allow" ||
+		egressRules[0]["egress"] != true ||
+		egressRules[0]["ipv4_cidr"] != "0.0.0.0/0" ||
+		egressRules[0]["matched_port_from"] != int32(1024) ||
+		egressRules[0]["matched_port_to"] != int32(65535) {
+		t.Errorf("unexpected NACL egress proof: %#v", egressRules[0])
+	}
+}
+
+func TestRunAWSPublicSSHPathRejectsInsufficientEvidence(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*cloud.Inventory)
+	}{
+		{
+			name: "no active internet gateway route",
+			mutate: func(inv *cloud.Inventory) {
+				for i := range inv.Resources {
+					if inv.Resources[i].Type == "aws.ec2.route_table" {
+						inv.Resources[i].Properties["routes"] = []map[string]any{
+							{"destination_cidr": "0.0.0.0/0", "gateway_id": "igw-123", "state": "blackhole"},
+						}
+					}
+				}
+			},
+		},
+		{
+			name: "NACL blocks inbound SSH",
+			mutate: func(inv *cloud.Inventory) {
+				for i := range inv.Resources {
+					if inv.Resources[i].Type == "aws.ec2.network_acl" {
+						inv.Resources[i].Properties["entries"] = []map[string]any{
+							{
+								"rule_number": int32(100), "protocol": "6",
+								"rule_action": "deny", "egress": false,
+								"ipv4_cidr":  "0.0.0.0/0",
+								"port_range": map[string]int32{"from": 22, "to": 22},
+							},
+						}
+					}
+				}
+			},
+		},
+		{
+			name: "NACL blocks outbound ephemeral return traffic",
+			mutate: func(inv *cloud.Inventory) {
+				for i := range inv.Resources {
+					if inv.Resources[i].Type == "aws.ec2.network_acl" {
+						inv.Resources[i].Properties["entries"] = []map[string]any{
+							{
+								"rule_number": int32(100), "protocol": "6",
+								"rule_action": "allow", "egress": false,
+								"ipv4_cidr":  "0.0.0.0/0",
+								"port_range": map[string]int32{"from": 22, "to": 22},
+							},
+							{
+								"rule_number": int32(100), "protocol": "6",
+								"rule_action": "deny", "egress": true,
+								"ipv4_cidr":  "0.0.0.0/0",
+								"port_range": map[string]int32{"from": 1024, "to": 65535},
+							},
+						}
+					}
+				}
+			},
+		},
+		{
+			name: "incomplete NACL coverage",
+			mutate: func(inv *cloud.Inventory) {
+				for i := range inv.Coverage {
+					if inv.Coverage[i].Category == "ec2_network_acls" {
+						inv.Coverage[i].Status = cloud.CoveragePartial
+					}
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inv := awsPublicSSHTestInventory()
+			tt.mutate(&inv)
+
+			report := NewReport()
+			RunAWSChecks(&report, inv)
+
+			if got := countAWSFinding(report, "AWS002"); got != 0 {
+				t.Errorf("expected no AWS002 finding with insufficient exposure evidence, got %d", got)
+			}
+		})
+	}
+}
+
+func TestAWSNetworkACLRuleNumbersAreUniquePerDirection(t *testing.T) {
+	acl := cloud.Resource{
+		ID:       "acl-direction-test",
+		Type:     "aws.ec2.network_acl",
+		Provider: cloud.ProviderAWS,
+		Properties: map[string]any{
+			"entries": []map[string]any{
+				{
+					"rule_number": int32(100),
+					"protocol":    "6",
+					"rule_action": "allow",
+					"egress":      false,
+					"ipv4_cidr":   "0.0.0.0/0",
+					"port_range":  map[string]int32{"from": 22, "to": 22},
+				},
+				{
+					"rule_number": int32(100),
+					"protocol":    "6",
+					"rule_action": "allow",
+					"egress":      true,
+					"ipv4_cidr":   "0.0.0.0/0",
+					"port_range":  map[string]int32{"from": 1024, "to": 65535},
+				},
+			},
+		},
+	}
+
+	allowed, known := awsNetworkACLAllowsIPv4TCPRange(acl, false, 22, 22)
+	if !known || !allowed {
+		t.Errorf("same rule number in opposite directions should be valid for inbound; allowed=%v known=%v", allowed, known)
+	}
+
+	allowed, known = awsNetworkACLAllowsIPv4TCPRange(acl, true, 1024, 65535)
+	if !known || !allowed {
+		t.Errorf("same rule number in opposite directions should be valid for outbound; allowed=%v known=%v", allowed, known)
+	}
+
+	entries := acl.Properties["entries"].([]map[string]any)
+	duplicate := make(map[string]any)
+	for key, value := range entries[0] {
+		duplicate[key] = value
+	}
+	duplicate["rule_action"] = "deny"
+	entries = append(entries, duplicate)
+	acl.Properties["entries"] = entries
+
+	allowed, known = awsNetworkACLAllowsIPv4TCPRange(acl, false, 22, 22)
+	if known || allowed {
+		t.Errorf("duplicate rule numbers in the same direction should be unknown; allowed=%v known=%v", allowed, known)
+	}
 }
