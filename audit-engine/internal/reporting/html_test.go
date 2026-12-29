@@ -113,7 +113,9 @@ func TestRenderHTMLIncludesExecutiveSummaryAndFindings(t *testing.T) {
 					RemediationRationale: "Reducing access exposure lowers risk",
 				},
 				Evidence: map[string]any{
-					"port": 22,
+					"port":              22,
+					"attachment_source": "direct_managed_policy_attachment",
+					"principal_groups":  []string{"operators", "developers"},
 				},
 			},
 		},
@@ -143,6 +145,11 @@ func TestRenderHTMLIncludesExecutiveSummaryAndFindings(t *testing.T) {
 		"Docker",
 		"GCP",
 		"Compute",
+		"attachment_source",
+		"direct_managed_policy_attachment",
+		"principal_groups",
+		"operators",
+		"developers",
 	}
 
 	for _, value := range required {

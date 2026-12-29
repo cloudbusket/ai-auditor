@@ -13,6 +13,7 @@ type awsIAMPolicyPrincipal struct {
 	Kind                string
 	Name                string
 	ARN                 string
+	Groups              []string
 	InlinePolicies      []cloud.AWSIAMInlinePolicy
 	AttachedPolicies    []cloud.AWSIAMAttachedPolicy
 	PermissionsBoundary *cloud.AWSIAMPermissionsBoundary
@@ -65,6 +66,7 @@ func checkAWSIAMUnrestrictedPolicyGrants(
 	for _, user := range assessment.Users {
 		principals = append(principals, awsIAMPolicyPrincipal{
 			Kind: "user", Name: user.UserName, ARN: user.ARN,
+			Groups:              append([]string(nil), user.Groups...),
 			InlinePolicies:      user.InlinePolicies,
 			AttachedPolicies:    user.AttachedPolicies,
 			PermissionsBoundary: user.PermissionsBoundary,
@@ -449,7 +451,13 @@ func addAWSIAMUnrestrictedPolicyFinding(
 		policyName,
 	)
 
+	attachmentSource := "direct_managed_policy_attachment"
+	if policyType == "inline" {
+		attachmentSource = "principal_inline_policy"
+	}
+
 	evidence := map[string]any{
+		"attachment_source":  attachmentSource,
 		"principal_type":     principal.Kind,
 		"principal_name":     principal.Name,
 		"principal_arn":      principal.ARN,
@@ -463,6 +471,10 @@ func addAWSIAMUnrestrictedPolicyFinding(
 		"resources":          []string{"*"},
 		"has_condition":      false,
 		"unrestricted_grant": true,
+	}
+
+	if principal.Kind == "user" && len(principal.Groups) > 0 {
+		evidence["principal_groups"] = append([]string(nil), principal.Groups...)
 	}
 
 	if principal.PermissionsBoundary != nil {

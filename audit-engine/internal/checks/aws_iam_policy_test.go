@@ -284,6 +284,7 @@ func TestRunAWSIAMChecksUnrestrictedPolicyGrants(t *testing.T) {
 			{
 				UserName: "alice",
 				ARN:      "arn:aws:iam::123456789012:user/alice",
+				Groups:   []string{"operators", "developers"},
 				InlinePolicies: []cloud.AWSIAMInlinePolicy{
 					{Name: "inline-admin", Document: awsIAMPolicyDocument(wildcardPolicy)},
 				},
@@ -356,6 +357,26 @@ func TestRunAWSIAMChecksUnrestrictedPolicyGrants(t *testing.T) {
 		}
 		if finding.Evidence["unrestricted_grant"] != true {
 			t.Errorf("missing unrestricted grant evidence: %+v", finding.Evidence)
+		}
+
+		wantSource := map[string]string{
+			"arn:aws:iam::123456789012:user/alice":      "principal_inline_policy",
+			"arn:aws:iam::123456789012:group/operators": "direct_managed_policy_attachment",
+			"arn:aws:iam::123456789012:role/deployment": "principal_inline_policy",
+		}[finding.Asset]
+		if got, ok := finding.Evidence["attachment_source"].(string); !ok || got != wantSource {
+			t.Errorf("unexpected attachment provenance for %s: got %v, want %q",
+				finding.Asset, finding.Evidence["attachment_source"], wantSource)
+		}
+
+		if finding.Asset == "arn:aws:iam::123456789012:user/alice" {
+			groups, ok := finding.Evidence["principal_groups"].([]string)
+			if !ok || len(groups) != 2 || groups[0] != "operators" || groups[1] != "developers" {
+				t.Errorf("user group-membership provenance missing or incorrect: %#v",
+					finding.Evidence["principal_groups"])
+			}
+		} else if _, exists := finding.Evidence["principal_groups"]; exists {
+			t.Errorf("non-user finding should not contain user group memberships: %+v", finding.Evidence)
 		}
 		if finding.Asset == "arn:aws:iam::123456789012:group/operators" &&
 			finding.Evidence["policy_version_id"] != "v3" {
