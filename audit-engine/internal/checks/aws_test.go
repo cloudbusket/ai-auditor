@@ -257,7 +257,7 @@ func TestResolveAWSEffectiveRouteTable(t *testing.T) {
 			resources: []cloud.Resource{
 				awsRouteTableResourceForTest("rtb-explicit", "vpc-1",
 					[]map[string]any{
-						{"subnet_id": "subnet-1", "main": false, "state": "associated"},
+						{"association_id": "rtbassoc-explicit-1", "subnet_id": "subnet-1", "main": false, "state": "associated"},
 					}),
 				awsRouteTableResourceForTest("rtb-main", "vpc-1",
 					[]map[string]any{
@@ -275,7 +275,7 @@ func TestResolveAWSEffectiveRouteTable(t *testing.T) {
 			resources: []cloud.Resource{
 				awsRouteTableResourceForTest("rtb-explicit", "vpc-1",
 					[]map[string]any{
-						{"subnet_id": "subnet-1", "main": false, "state": "associated"},
+						{"association_id": "rtbassoc-explicit-2", "subnet_id": "subnet-1", "main": false, "state": "associated"},
 					}),
 				awsRouteTableResourceForTest("rtb-main", "vpc-1",
 					[]map[string]any{
@@ -294,7 +294,7 @@ func TestResolveAWSEffectiveRouteTable(t *testing.T) {
 			resources: []cloud.Resource{
 				awsRouteTableResourceForTest("rtb-main", "vpc-1",
 					[]map[string]any{
-						{"subnet_id": "", "main": true, "state": "associated"},
+						{"association_id": "rtbassoc-main", "subnet_id": "", "main": true, "state": "associated"},
 					}),
 			},
 			vpcID:     "vpc-1",
@@ -325,11 +325,11 @@ func TestResolveAWSEffectiveRouteTable(t *testing.T) {
 			resources: []cloud.Resource{
 				awsRouteTableResourceForTest("rtb-a", "vpc-1",
 					[]map[string]any{
-						{"subnet_id": "subnet-1", "main": false, "state": "associated"},
+						{"association_id": "rtbassoc-ambiguous-a", "subnet_id": "subnet-1", "main": false, "state": "associated"},
 					}),
 				awsRouteTableResourceForTest("rtb-b", "vpc-1",
 					[]map[string]any{
-						{"subnet_id": "subnet-1", "main": false, "state": "associated"},
+						{"association_id": "rtbassoc-ambiguous-b", "subnet_id": "subnet-1", "main": false, "state": "associated"},
 					}),
 			},
 			vpcID:     "vpc-1",
@@ -401,6 +401,53 @@ func TestResolveAWSEffectiveRouteTable(t *testing.T) {
 		})
 	}
 }
+func TestResolveAWSEffectiveRouteTableEvidence(t *testing.T) {
+	inv := awsRouteTableCoverageInventory()
+	inv.Coverage[0].Status = cloud.CoverageCompleted
+	inv.Resources = []cloud.Resource{
+		awsRouteTableResourceForTest("rtb-explicit", "vpc-1",
+			[]map[string]any{
+				{
+					"association_id": "rtbassoc-explicit",
+					"subnet_id":      "subnet-1",
+					"main":           false,
+					"state":          "associated",
+				},
+			}),
+		awsRouteTableResourceForTest("rtb-main", "vpc-1",
+			[]map[string]any{
+				{
+					"association_id": "rtbassoc-main",
+					"subnet_id":      "",
+					"main":           true,
+					"state":          "associated",
+				},
+			}),
+	}
+
+	table, association, selection, found :=
+		resolveAWSEffectiveRouteTableEvidence(inv, "vpc-1", "subnet-1")
+
+	if !found {
+		t.Fatal("expected effective route table evidence to resolve")
+	}
+	if table.ID != "rtb-explicit" {
+		t.Errorf("route table ID = %q, want %q", table.ID, "rtb-explicit")
+	}
+	if selection != "explicit_subnet" {
+		t.Errorf("selection = %q, want %q", selection, "explicit_subnet")
+	}
+	if got := association["association_id"]; got != "rtbassoc-explicit" {
+		t.Errorf("association ID = %#v, want %q", got, "rtbassoc-explicit")
+	}
+	if got := association["subnet_id"]; got != "subnet-1" {
+		t.Errorf("association subnet ID = %#v, want %q", got, "subnet-1")
+	}
+	if got := association["state"]; got != "associated" {
+		t.Errorf("association state = %#v, want %q", got, "associated")
+	}
+}
+
 func TestAWSRouteTableHasActiveInternetGatewayRoute(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -494,6 +541,76 @@ func TestAWSRouteTableHasActiveInternetGatewayRoute(t *testing.T) {
 		})
 	}
 }
+func TestFindAWSActiveInternetGatewayRoute(t *testing.T) {
+	base := cloud.Resource{
+		Type:     "aws.ec2.route_table",
+		Provider: cloud.ProviderAWS,
+	}
+
+	t.Run("returns exact active route evidence", func(t *testing.T) {
+		route := map[string]any{
+			"destination_cidr": "0.0.0.0/0",
+			"gateway_id":       "igw-12345678",
+			"state":            "active",
+			"origin":           "CreateRoute",
+		}
+		resource := base
+		resource.Properties = map[string]any{
+			"routes": []map[string]any{route},
+		}
+
+		got, found := findAWSActiveInternetGatewayRoute(resource)
+		if !found {
+			t.Fatal("expected active Internet Gateway route")
+		}
+		for key, want := range route {
+			if got[key] != want {
+				t.Errorf("route evidence %q = %#v, want %#v", key, got[key], want)
+			}
+		}
+	})
+
+	t.Run("rejects ambiguous active default routes", func(t *testing.T) {
+		resource := base
+		resource.Properties = map[string]any{
+			"routes": []map[string]any{
+				{
+					"destination_cidr": "0.0.0.0/0",
+					"gateway_id":       "igw-11111111",
+					"state":            "active",
+				},
+				{
+					"destination_cidr": "0.0.0.0/0",
+					"gateway_id":       "igw-22222222",
+					"state":            "active",
+				},
+			},
+		}
+
+		if _, found := findAWSActiveInternetGatewayRoute(resource); found {
+			t.Fatal("expected ambiguous route evidence to be rejected")
+		}
+	})
+
+	t.Run("rejects wrong resource identity", func(t *testing.T) {
+		resource := base
+		resource.Type = "aws.ec2.subnet"
+		resource.Properties = map[string]any{
+			"routes": []map[string]any{
+				{
+					"destination_cidr": "0.0.0.0/0",
+					"gateway_id":       "igw-12345678",
+					"state":            "active",
+				},
+			},
+		}
+
+		if _, found := findAWSActiveInternetGatewayRoute(resource); found {
+			t.Fatal("expected wrong resource type to be rejected")
+		}
+	})
+}
+
 func TestFindAWSUnrestrictedSSHGroups(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -680,7 +797,7 @@ func TestResolveAWSNetworkACL(t *testing.T) {
 			name:     "unique subnet association",
 			coverage: cloud.CoverageCompleted,
 			associations: [][]map[string]string{
-				{{"subnet_id": "subnet-123"}},
+				{{"association_id": "aclassoc-123", "subnet_id": "subnet-123"}},
 			},
 			wantKnown: true,
 			wantID:    "acl-123",
@@ -696,8 +813,8 @@ func TestResolveAWSNetworkACL(t *testing.T) {
 			name:     "ambiguous associations",
 			coverage: cloud.CoverageCompleted,
 			associations: [][]map[string]string{
-				{{"subnet_id": "subnet-123"}},
-				{{"subnet_id": "subnet-123"}},
+				{{"association_id": "aclassoc-456", "subnet_id": "subnet-123"}},
+				{{"association_id": "aclassoc-789", "subnet_id": "subnet-123"}},
 			},
 		},
 		{
@@ -743,6 +860,56 @@ func TestResolveAWSNetworkACL(t *testing.T) {
 		})
 	}
 }
+func TestResolveAWSNetworkACLAssociation(t *testing.T) {
+	inv := cloud.Inventory{
+		Provider: cloud.ProviderAWS,
+		Coverage: []cloud.Coverage{
+			{
+				Provider: cloud.ProviderAWS,
+				Category: "ec2_network_acls",
+				Status:   cloud.CoverageCompleted,
+			},
+		},
+		Resources: []cloud.Resource{
+			{
+				ID:       "acl-123",
+				Type:     "aws.ec2.network_acl",
+				Provider: cloud.ProviderAWS,
+				Properties: map[string]any{
+					"associations": []map[string]string{
+						{
+							"association_id": "aclassoc-other",
+							"subnet_id":      "subnet-other",
+						},
+						{
+							"association_id": "aclassoc-123",
+							"subnet_id":      "subnet-123",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	acl, association, found :=
+		resolveAWSNetworkACLAssociation(inv, "subnet-123")
+
+	if !found {
+		t.Fatal("expected NACL association evidence to resolve")
+	}
+	if acl.ID != "acl-123" {
+		t.Errorf("ACL ID = %q, want %q", acl.ID, "acl-123")
+	}
+	if association["association_id"] != "aclassoc-123" {
+		t.Errorf("association ID = %q, want %q",
+			association["association_id"], "aclassoc-123")
+	}
+	if association["subnet_id"] != "subnet-123" {
+		t.Errorf("association subnet ID = %q, want %q",
+			association["subnet_id"], "subnet-123")
+	}
+}
+
 func TestAWSNetworkACLAllowsIPv4TCPRange(t *testing.T) {
 	rule := func(number int32, protocol, action, cidr string, egress bool, from, to int32) map[string]any {
 		entry := map[string]any{
@@ -1108,7 +1275,7 @@ func awsPublicSSHTestInventory() cloud.Inventory {
 				Properties: map[string]any{
 					"vpc_id": "vpc-123",
 					"associations": []map[string]any{
-						{"subnet_id": "", "main": true, "state": "associated"},
+						{"association_id": "rtbassoc-main", "subnet_id": "", "main": true, "state": "associated"},
 					},
 					"routes": []map[string]any{
 						{"destination_cidr": "0.0.0.0/0", "gateway_id": "igw-123", "state": "active"},
@@ -1205,6 +1372,24 @@ func TestRunAWSPublicSSHPath(t *testing.T) {
 	}
 	if finding.Evidence["network_acl_id"] != "acl-123" {
 		t.Errorf("unexpected NACL evidence: %v", finding.Evidence["network_acl_id"])
+	}
+
+	provenance := map[string]any{
+		"route_table_association_id":        "rtbassoc-main",
+		"route_table_association_subnet_id": "",
+		"route_table_association_main":      true,
+		"route_table_association_state":     "associated",
+		"route_table_association_selection": "vpc_main",
+		"internet_gateway_id":               "igw-123",
+		"internet_gateway_route_state":      "active",
+		"network_acl_association_id":        "aclassoc-123",
+		"network_acl_association_subnet_id": "subnet-123",
+	}
+
+	for key, want := range provenance {
+		if got := finding.Evidence[key]; got != want {
+			t.Errorf("evidence[%q] = %#v, want %#v", key, got, want)
+		}
 	}
 
 	securityGroups, ok := finding.Evidence["security_groups_allowing_ssh"].([]string)
@@ -1379,5 +1564,101 @@ func TestAWSNetworkACLRuleNumbersAreUniquePerDirection(t *testing.T) {
 	allowed, known = awsNetworkACLAllowsIPv4TCPRange(acl, false, 22, 22)
 	if known || allowed {
 		t.Errorf("duplicate rule numbers in the same direction should be unknown; allowed=%v known=%v", allowed, known)
+	}
+}
+
+func TestResolveAWSEffectiveRouteTableEvidenceAssociationID(t *testing.T) {
+	tests := []struct {
+		name        string
+		association map[string]any
+		subnetID    string
+		wantFound   bool
+		wantID      string
+		wantSource  string
+	}{
+		{
+			name: "valid main table fallback",
+			association: map[string]any{
+				"association_id": "rtbassoc-main",
+				"subnet_id":      "",
+				"main":           true,
+				"state":          "associated",
+			},
+			subnetID:   "subnet-1",
+			wantFound:  true,
+			wantID:     "rtbassoc-main",
+			wantSource: "vpc_main",
+		},
+		{
+			name: "explicit association missing ID",
+			association: map[string]any{
+				"subnet_id": "subnet-1",
+				"main":      false,
+				"state":     "associated",
+			},
+			subnetID: "subnet-1",
+		},
+		{
+			name: "main association missing ID",
+			association: map[string]any{
+				"subnet_id": "",
+				"main":      true,
+				"state":     "associated",
+			},
+			subnetID: "subnet-1",
+		},
+		{
+			name: "explicit association blank ID",
+			association: map[string]any{
+				"association_id": "  ",
+				"subnet_id":      "subnet-1",
+				"main":           false,
+				"state":          "associated",
+			},
+			subnetID: "subnet-1",
+		},
+		{
+			name: "main association blank ID",
+			association: map[string]any{
+				"association_id": "",
+				"subnet_id":      "",
+				"main":           true,
+				"state":          "associated",
+			},
+			subnetID: "subnet-1",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inv := awsRouteTableCoverageInventory()
+			inv.Coverage[0].Status = cloud.CoverageCompleted
+			inv.Resources = []cloud.Resource{
+				awsRouteTableResourceForTest(
+					"rtb-test",
+					"vpc-1",
+					[]map[string]any{tt.association},
+				),
+			}
+
+			_, association, selection, found :=
+				resolveAWSEffectiveRouteTableEvidence(inv, "vpc-1", tt.subnetID)
+
+			if found != tt.wantFound {
+				t.Fatalf("found = %v, want %v", found, tt.wantFound)
+			}
+
+			if !tt.wantFound {
+				return
+			}
+
+			if got := association["association_id"]; got != tt.wantID {
+				t.Errorf("association ID = %#v, want %q", got, tt.wantID)
+			}
+
+			if selection != tt.wantSource {
+				t.Errorf("selection = %q, want %q", selection, tt.wantSource)
+			}
+		})
 	}
 }

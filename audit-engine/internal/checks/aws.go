@@ -121,16 +121,34 @@ func resolveAWSEffectiveRouteTable(
 	vpcID string,
 	subnetID string,
 ) (cloud.Resource, bool) {
+	resource, _, _, known := resolveAWSEffectiveRouteTableEvidence(
+		inv, vpcID, subnetID,
+	)
+	return resource, known
+}
+
+// resolveAWSEffectiveRouteTableEvidence returns the effective route table,
+// its actual selected association, and how that association was selected.
+func resolveAWSEffectiveRouteTableEvidence(
+	inv cloud.Inventory,
+	vpcID string,
+	subnetID string,
+) (cloud.Resource, map[string]any, string, bool) {
 	vpcID = strings.TrimSpace(vpcID)
 	subnetID = strings.TrimSpace(subnetID)
 
 	if !awsCoverageComplete(inv, "ec2_route_tables") ||
 		vpcID == "" || subnetID == "" {
-		return cloud.Resource{}, false
+		return cloud.Resource{}, nil, "", false
 	}
 
-	var explicitMatches []cloud.Resource
-	var mainMatches []cloud.Resource
+	type candidate struct {
+		resource    cloud.Resource
+		association map[string]any
+	}
+
+	var explicitMatches []candidate
+	var mainMatches []candidate
 
 	for _, resource := range inv.Resources {
 		if resource.Provider != cloud.ProviderAWS ||
@@ -145,78 +163,94 @@ func resolveAWSEffectiveRouteTable(
 
 		value, exists := resource.Properties["associations"]
 		if !exists {
-			return cloud.Resource{}, false
+			return cloud.Resource{}, nil, "", false
 		}
 
 		associations, ok := value.([]map[string]any)
 		if !ok {
-			return cloud.Resource{}, false
+			return cloud.Resource{}, nil, "", false
 		}
 
 		for _, association := range associations {
 			associatedSubnet, ok := association["subnet_id"].(string)
 			if !ok {
-				return cloud.Resource{}, false
+				return cloud.Resource{}, nil, "", false
 			}
 
 			isMain, ok := association["main"].(bool)
 			if !ok {
-				return cloud.Resource{}, false
+				return cloud.Resource{}, nil, "", false
 			}
 
 			state, ok := association["state"].(string)
 			if !ok || strings.TrimSpace(state) == "" {
-				return cloud.Resource{}, false
+				return cloud.Resource{}, nil, "", false
+			}
+
+			match := candidate{
+				resource:    resource,
+				association: association,
 			}
 
 			if strings.TrimSpace(associatedSubnet) == subnetID {
 				if state != "associated" {
-					return cloud.Resource{}, false
+					return cloud.Resource{}, nil, "", false
 				}
-				explicitMatches = append(explicitMatches, resource)
+				explicitMatches = append(explicitMatches, match)
 			}
 
 			if isMain {
-				mainMatches = append(mainMatches, resource)
+				mainMatches = append(mainMatches, match)
 			}
 		}
 	}
 
 	if len(explicitMatches) == 1 {
-		return explicitMatches[0], true
+		match := explicitMatches[0]
+		associationID, ok := match.association["association_id"].(string)
+		if !ok || strings.TrimSpace(associationID) == "" {
+			return cloud.Resource{}, nil, "", false
+		}
+		return match.resource, match.association, "explicit_subnet", true
 	}
 	if len(explicitMatches) > 1 {
-		return cloud.Resource{}, false
+		return cloud.Resource{}, nil, "", false
 	}
 
 	if len(mainMatches) != 1 {
-		return cloud.Resource{}, false
+		return cloud.Resource{}, nil, "", false
 	}
 
-	mainAssociations, _ := mainMatches[0].Properties["associations"].([]map[string]any)
-	for _, association := range mainAssociations {
-		isMain, _ := association["main"].(bool)
-		state, _ := association["state"].(string)
-		if isMain && state != "associated" {
-			return cloud.Resource{}, false
-		}
+	match := mainMatches[0]
+	state, ok := match.association["state"].(string)
+	if !ok || state != "associated" {
+		return cloud.Resource{}, nil, "", false
 	}
 
-	return mainMatches[0], true
+	associationID, ok := match.association["association_id"].(string)
+	if !ok || strings.TrimSpace(associationID) == "" {
+		return cloud.Resource{}, nil, "", false
+	}
+
+	return match.resource, match.association, "vpc_main", true
 }
 
-// awsRouteTableHasActiveInternetGatewayRoute reports whether a route table
-// contains an active IPv4 default route targeting an Internet Gateway.
-func awsRouteTableHasActiveInternetGatewayRoute(resource cloud.Resource) bool {
+// findAWSActiveInternetGatewayRoute returns the exact active IPv4 default
+// route targeting an Internet Gateway.
+func findAWSActiveInternetGatewayRoute(
+	resource cloud.Resource,
+) (map[string]any, bool) {
 	if resource.Provider != cloud.ProviderAWS ||
 		resource.Type != "aws.ec2.route_table" {
-		return false
+		return nil, false
 	}
 
 	routes, ok := resource.Properties["routes"].([]map[string]any)
 	if !ok {
-		return false
+		return nil, false
 	}
+
+	var matches []map[string]any
 
 	for _, route := range routes {
 		destination, _ := route["destination_cidr"].(string)
@@ -226,11 +260,22 @@ func awsRouteTableHasActiveInternetGatewayRoute(resource cloud.Resource) bool {
 		if destination == "0.0.0.0/0" &&
 			strings.HasPrefix(gatewayID, "igw-") &&
 			state == "active" {
-			return true
+			matches = append(matches, route)
 		}
 	}
 
-	return false
+	if len(matches) != 1 {
+		return nil, false
+	}
+
+	return matches[0], true
+}
+
+// awsRouteTableHasActiveInternetGatewayRoute reports whether a route table
+// contains an active IPv4 default route targeting an Internet Gateway.
+func awsRouteTableHasActiveInternetGatewayRoute(resource cloud.Resource) bool {
+	_, known := findAWSActiveInternetGatewayRoute(resource)
+	return known
 }
 
 // findAWSUnrestrictedSSHGroups returns attached security groups that allow
@@ -381,12 +426,27 @@ func resolveAWSNetworkACL(
 	inv cloud.Inventory,
 	subnetID string,
 ) (cloud.Resource, bool) {
-	if !awsCoverageComplete(inv, "ec2_network_acls") ||
-		strings.TrimSpace(subnetID) == "" {
-		return cloud.Resource{}, false
+	resource, _, known := resolveAWSNetworkACLAssociation(inv, subnetID)
+	return resource, known
+}
+
+// resolveAWSNetworkACLAssociation returns the unique network ACL associated
+// with the subnet and the exact association record proving that relationship.
+func resolveAWSNetworkACLAssociation(
+	inv cloud.Inventory,
+	subnetID string,
+) (cloud.Resource, map[string]string, bool) {
+	subnetID = strings.TrimSpace(subnetID)
+	if !awsCoverageComplete(inv, "ec2_network_acls") || subnetID == "" {
+		return cloud.Resource{}, nil, false
 	}
 
-	var matches []cloud.Resource
+	type candidate struct {
+		resource    cloud.Resource
+		association map[string]string
+	}
+
+	var matches []candidate
 
 	for _, resource := range inv.Resources {
 		if resource.Provider != cloud.ProviderAWS ||
@@ -396,31 +456,39 @@ func resolveAWSNetworkACL(
 
 		value, exists := resource.Properties["associations"]
 		if !exists {
-			return cloud.Resource{}, false
+			return cloud.Resource{}, nil, false
 		}
 
 		associations, ok := value.([]map[string]string)
 		if !ok {
-			return cloud.Resource{}, false
+			return cloud.Resource{}, nil, false
 		}
 
 		for _, association := range associations {
 			associatedSubnet := strings.TrimSpace(association["subnet_id"])
 			if associatedSubnet == "" {
-				return cloud.Resource{}, false
+				return cloud.Resource{}, nil, false
 			}
 
-			if associatedSubnet == strings.TrimSpace(subnetID) {
-				matches = append(matches, resource)
+			if associatedSubnet == subnetID {
+				associationID := strings.TrimSpace(association["association_id"])
+				if associationID == "" {
+					return cloud.Resource{}, nil, false
+				}
+
+				matches = append(matches, candidate{
+					resource:    resource,
+					association: association,
+				})
 			}
 		}
 	}
 
 	if len(matches) != 1 {
-		return cloud.Resource{}, false
+		return cloud.Resource{}, nil, false
 	}
 
-	return matches[0], true
+	return matches[0].resource, matches[0].association, true
 }
 
 // awsNetworkACLAllowsIPv4TCPRange proves whether a network ACL permits
@@ -823,43 +891,45 @@ func checkAWSPublicSSHPaths(report *Report, inv cloud.Inventory) {
 			continue
 		}
 
-		routeTable, known := resolveAWSEffectiveRouteTable(inv, vpcID, subnetID)
-		if !known || !awsRouteTableHasActiveInternetGatewayRoute(routeTable) {
+		routeTable, routeAssociation, routeSelection, known :=
+			resolveAWSEffectiveRouteTableEvidence(inv, vpcID, subnetID)
+		if !known {
+			continue
+		}
+
+		internetGatewayRoute, known :=
+			findAWSActiveInternetGatewayRoute(routeTable)
+		if !known {
 			continue
 		}
 
 		securityGroups, securityGroupRules, known :=
-
 			findAWSUnrestrictedSSHGroupEvidence(inv, instance)
-
 		if !known || len(securityGroups) == 0 || len(securityGroupRules) == 0 {
-
 			continue
-
 		}
 
 		sort.Strings(securityGroups)
 
-		networkACL, known := resolveAWSNetworkACL(inv, subnetID)
+		networkACL, naclAssociation, known :=
+			resolveAWSNetworkACLAssociation(inv, subnetID)
 		if !known {
 			continue
 		}
 
 		inboundAllowed, inboundKnown, inboundEvidence :=
-
 			awsNetworkACLAllowsIPv4TCPRangeWithEvidence(
-
 				networkACL, false, 22, 22,
 			)
 
 		outboundAllowed, outboundKnown, outboundEvidence :=
-
 			awsNetworkACLAllowsIPv4TCPRangeWithEvidence(
-
 				networkACL, true, 1024, 65535,
 			)
+
 		if !inboundKnown || !outboundKnown ||
-			!inboundAllowed || !outboundAllowed || len(inboundEvidence) == 0 || len(outboundEvidence) == 0 {
+			!inboundAllowed || !outboundAllowed ||
+			len(inboundEvidence) == 0 || len(outboundEvidence) == 0 {
 			continue
 		}
 
@@ -882,23 +952,33 @@ func checkAWSPublicSSHPaths(report *Report, inv cloud.Inventory) {
 			Description:    "The running instance has a public IPv4 address, an active IPv4 default route to an Internet Gateway, an attached security group allowing TCP/22 from 0.0.0.0/0, and an associated network ACL permitting the required inbound and outbound IPv4 TCP traffic. This establishes a potentially exposed network path, not successful host-level access. The host firewall and SSH service state were not assessed.",
 			Recommendation: "Restrict SSH ingress to approved administrative source CIDRs or remove direct public SSH access. Prefer private instances with controlled administration through Systems Manager, a bastion, or a VPN. Reassess after changing the security group, route, or network ACL.",
 			Evidence: map[string]any{
-				"instance_id":                    instanceID,
-				"public_ip":                      publicIP,
-				"instance_state":                 state,
-				"vpc_id":                         vpcID,
-				"subnet_id":                      subnetID,
-				"route_table_id":                 routeTable.ID,
-				"internet_gateway_route":         "0.0.0.0/0",
-				"security_groups_allowing_ssh":   securityGroups,
-				"security_group_rules":           securityGroupRules,
-				"network_acl_id":                 networkACL.ID,
-				"network_acl_ingress_rules":      inboundEvidence,
-				"network_acl_egress_rules":       outboundEvidence,
-				"inbound_tcp_22_allowed":         inboundAllowed,
-				"outbound_tcp_ephemeral_allowed": outboundAllowed,
-				"host_firewall_assessed":         false,
-				"ssh_service_assessed":           false,
-				"region":                         instance.Region,
+				"instance_id":                       instanceID,
+				"public_ip":                         publicIP,
+				"instance_state":                    state,
+				"vpc_id":                            vpcID,
+				"subnet_id":                         subnetID,
+				"route_table_id":                    routeTable.ID,
+				"route_table_association_id":        routeAssociation["association_id"],
+				"route_table_association_subnet_id": routeAssociation["subnet_id"],
+				"route_table_association_main":      routeAssociation["main"],
+				"route_table_association_state":     routeAssociation["state"],
+				"route_table_association_selection": routeSelection,
+				"internet_gateway_route":            "0.0.0.0/0",
+				"internet_gateway_id":               internetGatewayRoute["gateway_id"],
+				"internet_gateway_route_state":      internetGatewayRoute["state"],
+				"internet_gateway_route_origin":     internetGatewayRoute["origin"],
+				"security_groups_allowing_ssh":      securityGroups,
+				"security_group_rules":              securityGroupRules,
+				"network_acl_id":                    networkACL.ID,
+				"network_acl_association_id":        naclAssociation["association_id"],
+				"network_acl_association_subnet_id": naclAssociation["subnet_id"],
+				"network_acl_ingress_rules":         inboundEvidence,
+				"network_acl_egress_rules":          outboundEvidence,
+				"inbound_tcp_22_allowed":            inboundAllowed,
+				"outbound_tcp_ephemeral_allowed":    outboundAllowed,
+				"host_firewall_assessed":            false,
+				"ssh_service_assessed":              false,
+				"region":                            instance.Region,
 			},
 		})
 	}
