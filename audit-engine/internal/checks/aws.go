@@ -19,6 +19,12 @@ func RunAWSChecks(report *Report, inv cloud.Inventory) {
 		checkAWSPublicIPs(report, inv)
 	}
 
+	// EBS assessment is independent of EC2 network discovery coverage.
+	if awsCoverageComplete(inv, "ec2_volumes") {
+		checkAWSUnencryptedEBSVolumes(report, inv)
+		checkAWSUnattachedEBSVolumes(report, inv)
+	}
+
 	requiredCoverage := []string{
 		"ec2_instances",
 		"ec2_subnets",
@@ -34,6 +40,168 @@ func RunAWSChecks(report *Report, inv cloud.Inventory) {
 	}
 
 	checkAWSPublicSSHPaths(report, inv)
+}
+
+// checkAWSUnencryptedEBSVolumes reports EBS volumes explicitly confirmed
+// as unencrypted. Missing or malformed encryption evidence is treated as unknown.
+func checkAWSUnencryptedEBSVolumes(report *Report, inv cloud.Inventory) {
+	type volumeIdentity struct {
+		id     string
+		region string
+	}
+
+	counts := make(map[volumeIdentity]int)
+	for _, resource := range inv.Resources {
+		if resource.Type != "aws.ec2.volume" {
+			continue
+		}
+		id := strings.TrimSpace(resource.ID)
+		if id == "" {
+			continue
+		}
+		key := volumeIdentity{id: id, region: strings.TrimSpace(resource.Region)}
+		counts[key]++
+	}
+
+	for _, resource := range inv.Resources {
+		if resource.Type != "aws.ec2.volume" {
+			continue
+		}
+
+		volumeID := strings.TrimSpace(resource.ID)
+		if volumeID == "" {
+			continue
+		}
+
+		key := volumeIdentity{
+			id:     volumeID,
+			region: strings.TrimSpace(resource.Region),
+		}
+		if counts[key] != 1 {
+			continue
+		}
+
+		encrypted, known := resource.Properties["encrypted"].(bool)
+		if !known || encrypted {
+			continue
+		}
+
+		finding := Finding{
+			ID:       "AWS003",
+			Source:   "aws",
+			Category: "storage_security",
+			Asset:    volumeID,
+			Status:   StatusWarning,
+			Severity: "high",
+			Message: fmt.Sprintf(
+				"EBS volume %s is not encrypted",
+				volumeID,
+			),
+			Description: "The collected AWS inventory explicitly reports that this EBS volume is unencrypted. " +
+				"Data stored on the volume does not receive EBS encryption at rest. " +
+				"This finding does not establish whether application-level encryption is in use.",
+			Recommendation: "Plan a controlled migration to an encrypted replacement volume. " +
+				"Create an application-consistent snapshot, create an encrypted copy using an approved KMS key, " +
+				"restore a replacement volume, and schedule a controlled cutover. " +
+				"Validate application integrity and recovery before retiring the original volume.",
+			Evidence: map[string]any{
+				"volume_id":                  volumeID,
+				"account_id":                 inv.AccountID,
+				"region":                     resource.Region,
+				"availability_zone":          resource.Properties["availability_zone"],
+				"encrypted":                  false,
+				"kms_key_id":                 resource.Properties["kms_key_id"],
+				"size_gib":                   resource.Properties["size_gib"],
+				"volume_type":                resource.Properties["volume_type"],
+				"state":                      resource.Properties["state"],
+				"snapshot_id":                resource.Properties["snapshot_id"],
+				"source_volume_id":           resource.Properties["source_volume_id"],
+				"attachments":                resource.Properties["attachments"],
+				"encryption_evidence_source": "DescribeVolumes",
+			},
+		}
+
+		finding.Fingerprint = stableFingerprint(finding)
+		report.Add(finding)
+	}
+}
+
+// checkAWSUnattachedEBSVolumes reports EBS volumes explicitly observed
+// in the available state. This indicates no current attachment, not necessarily
+// waste or permission to delete the volume.
+func checkAWSUnattachedEBSVolumes(report *Report, inv cloud.Inventory) {
+	type volumeIdentity struct {
+		id     string
+		region string
+	}
+
+	counts := make(map[volumeIdentity]int)
+	for _, resource := range inv.Resources {
+		if resource.Type != "aws.ec2.volume" {
+			continue
+		}
+		id := strings.TrimSpace(resource.ID)
+		if id == "" {
+			continue
+		}
+		key := volumeIdentity{id: id, region: strings.TrimSpace(resource.Region)}
+		counts[key]++
+	}
+
+	for _, resource := range inv.Resources {
+		if resource.Type != "aws.ec2.volume" {
+			continue
+		}
+
+		volumeID := strings.TrimSpace(resource.ID)
+		if volumeID == "" {
+			continue
+		}
+
+		region := strings.TrimSpace(resource.Region)
+		key := volumeIdentity{id: volumeID, region: region}
+
+		// Duplicate identities are ambiguous. Do not choose one arbitrarily.
+		if counts[key] != 1 {
+			continue
+		}
+
+		state, ok := resource.Properties["state"].(string)
+		if !ok || strings.ToLower(strings.TrimSpace(state)) != "available" {
+			continue
+		}
+
+		finding := Finding{
+			ID:       "AWS004",
+			Source:   "aws",
+			Category: "storage_cost",
+			Asset:    volumeID,
+			Status:   StatusWarning,
+			Severity: "low",
+			Message: fmt.Sprintf(
+				"EBS volume %s is unattached",
+				volumeID,
+			),
+			Description:    "AWS inventory reports this EBS volume in the available state, indicating that it has no current EC2 attachment. Provisioned EBS storage can continue to incur charges while the volume exists. This evidence does not establish that the volume is unused or safe to delete.",
+			Recommendation: "Confirm the volume owner, purpose, retention requirements, and recovery dependencies. If it is no longer required, take and validate an appropriate snapshot where needed, then follow your organization's approved decommissioning process.",
+			Evidence: map[string]any{
+				"volume_id":         volumeID,
+				"account_id":        inv.AccountID,
+				"region":            region,
+				"availability_zone": resource.Properties["availability_zone"],
+				"state":             state,
+				"size_gib":          resource.Properties["size_gib"],
+				"volume_type":       resource.Properties["volume_type"],
+				"create_time":       resource.Properties["create_time"],
+				"snapshot_id":       resource.Properties["snapshot_id"],
+				"volume_arn":        resource.Properties["volume_arn"],
+				"evidence_source":   "DescribeVolumes",
+			},
+		}
+
+		finding.Fingerprint = stableFingerprint(finding)
+		report.Add(finding)
+	}
 }
 
 // awsCoverageComplete ensures the inventory category was collected completely.

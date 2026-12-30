@@ -1,12 +1,14 @@
 package reporting
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/checks"
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/cloud"
+	"github.com/cloudbusket/ai-auditor/audit-engine/internal/graph"
 )
 
 func TestCountRiskBandsSeparatesAssessmentBlocked(t *testing.T) {
@@ -903,5 +905,162 @@ func TestRenderHTMLEscapesUntrustedAWSComputeOptimizerContent(t *testing.T) {
 	}
 	if !strings.Contains(output, "&lt;script&gt;") {
 		t.Error("expected AWS Compute Optimizer content to be HTML-escaped")
+	}
+}
+
+func TestRenderHTMLIncludesAWSResourceGraph(t *testing.T) {
+	report := checks.Report{
+		GeneratedAt: time.Now().UTC(),
+		ResourceGraph: &graph.Graph{
+			Provider:  cloud.ProviderAWS,
+			AccountID: "123456789012",
+			Nodes: []graph.Node{
+				{
+					ResourceID: "i-1234567890",
+					Name:       "audit-instance",
+					Type:       "aws.ec2.instance",
+					Provider:   cloud.ProviderAWS,
+					Region:     "eu-north-1",
+					State:      graph.NodeObserved,
+				},
+				{
+					ResourceID: "subnet-123456",
+					Type:       "aws.ec2.subnet",
+					Provider:   cloud.ProviderAWS,
+					Region:     "eu-north-1",
+					State:      graph.NodeReferenced,
+				},
+			},
+			Edges: []graph.Edge{
+				{
+					Source:     "aws:123456789012:eu-north-1:aws.ec2.instance:i-1234567890",
+					Target:     "aws:123456789012:eu-north-1:aws.ec2.subnet:subnet-123456",
+					Type:       graph.RelationshipInstanceSubnet,
+					Resolution: graph.ResolutionResolved,
+					Provenance: graph.Provenance{
+						ResourceID: "i-1234567890",
+						Property:   "subnet_id",
+						Attributes: map[string]any{"subnet_id": "subnet-123456"},
+					},
+				},
+			},
+			Diagnostics: []graph.Diagnostic{
+				{
+					Code:     "GRAPH_TEST_WARNING",
+					Severity: "warning",
+					Resource: "subnet-123456",
+					Message:  "Test graph diagnostic",
+				},
+			},
+		},
+	}
+
+	html, err := RenderHTML(report)
+	if err != nil {
+		t.Fatalf("RenderHTML() error = %v", err)
+	}
+
+	output := string(html)
+	required := []string{
+		"AWS Resource Intelligence",
+		"Graph nodes",
+		"Relationships",
+		"Graph diagnostics",
+		"i-1234567890",
+		"audit-instance",
+		"subnet-123456",
+		"referenced_only",
+		"instance_to_subnet",
+		"resolved",
+		"subnet_id",
+		"GRAPH_TEST_WARNING",
+		"Test graph diagnostic",
+		"Reference-only nodes represent resources mentioned by other resources",
+	}
+
+	required = append(required,
+		"aws-graph-workspace",
+		"aws-graph-canvas",
+		"aws-resource-graph",
+		"aws-graph-edges",
+		"aws-graph-nodes",
+		"aws-graph-viewport",
+		"aws-graph-inspector",
+		`svg.setAttribute("viewBox", "0 0 " + width + " " + height);`,
+		`viewport.setAttribute(`,
+		`"translate(" + panX + " " + panY + ") scale(" + scale + ")"`,
+
+		"aws-resource-graph-data",
+		"data-graph-action",
+		"aws-graph-filter",
+		"aws-graph-type",
+		"computeLayout",
+		"updateIncidentEdges",
+		"showNode",
+		"showEdge",
+		"pointermove",
+		"wheel",
+		"application/json",
+	)
+
+	for _, value := range required {
+		if !strings.Contains(output, value) {
+			t.Errorf("HTML report missing expected graph content %q", value)
+		}
+	}
+}
+
+func TestRenderHTMLAWSResourceGraphJSONIsSafe(t *testing.T) {
+	const maliciousName = `</script><script>alert("injected")</script>`
+
+	report := checks.Report{
+		GeneratedAt: time.Now().UTC(),
+		ResourceGraph: &graph.Graph{
+			Provider: cloud.ProviderAWS,
+			Nodes: []graph.Node{
+				{
+					ResourceID: "i-security-test",
+					Name:       maliciousName,
+					Type:       "aws.ec2.instance",
+					Provider:   cloud.ProviderAWS,
+					State:      graph.NodeObserved,
+				},
+			},
+			Edges:       []graph.Edge{},
+			Diagnostics: []graph.Diagnostic{},
+		},
+	}
+
+	html, err := RenderHTML(report)
+	if err != nil {
+		t.Fatalf("RenderHTML() error = %v", err)
+	}
+
+	output := string(html)
+	const marker = `<script type="application/json" id="aws-resource-graph-data">`
+	start := strings.Index(output, marker)
+	if start < 0 {
+		t.Fatal("embedded AWS resource graph JSON element not found")
+	}
+
+	start += len(marker)
+	end := strings.Index(output[start:], "</script>")
+	if end < 0 {
+		t.Fatal("embedded AWS resource graph JSON closing tag not found")
+	}
+
+	payload := output[start : start+end]
+
+	if strings.Contains(payload, `</script><script>`) {
+		t.Fatal("resource name escaped the graph JSON script element")
+	}
+
+	var decoded graph.Graph
+	if err := json.Unmarshal([]byte(payload), &decoded); err != nil {
+		t.Fatalf("embedded graph JSON is invalid: %v", err)
+	}
+
+	if len(decoded.Nodes) != 1 || decoded.Nodes[0].Name != maliciousName {
+		t.Fatalf("resource name did not survive JSON encoding safely: %#v", decoded.Nodes)
 	}
 }

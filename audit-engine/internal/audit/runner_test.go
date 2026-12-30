@@ -212,6 +212,10 @@ func TestRunCloudDiscoverySuccess(t *testing.T) {
 		t.Fatal("expected cloud inventory in report")
 	}
 
+	if report.ResourceGraph != nil {
+		t.Error("expected no AWS resource graph for GCP discovery")
+	}
+
 	if report.CloudInventory.ProjectID != "test-project" {
 		t.Errorf("expected project test-project, got %q",
 			report.CloudInventory.ProjectID)
@@ -339,6 +343,72 @@ func TestRunCloudDiscoveryErrorPreservesInventory(t *testing.T) {
 	}
 }
 
+func TestRunAWSCloudDiscoveryErrorPreservesResourceGraph(t *testing.T) {
+	collector := &testCloudCollector{
+		inventory: cloud.Inventory{
+			Provider:  cloud.ProviderAWS,
+			AccountID: "123456789012",
+			Resources: []cloud.Resource{
+				{
+					ID:       "i-partial123",
+					Name:     "partial-instance",
+					Type:     "aws.ec2.instance",
+					Provider: cloud.ProviderAWS,
+					Region:   "eu-north-1",
+					Properties: map[string]any{
+						"state": "running",
+					},
+				},
+			},
+			Coverage: []cloud.Coverage{
+				{
+					Provider: cloud.ProviderAWS,
+					Category: "ec2_instances",
+					Status:   cloud.CoverageError,
+					Message:  "Pagination failed after partial results",
+				},
+			},
+		},
+		err: errors.New("cloud API pagination failed"),
+	}
+
+	report := Run(
+		context.Background(),
+		&testAppSecScanner{},
+		Config{
+			CloudCollector: collector,
+		},
+	)
+
+	if report.CloudInventory == nil {
+		t.Fatal("expected partial AWS inventory to be preserved")
+	}
+
+	if report.ResourceGraph == nil {
+		t.Fatal("expected resource graph from partial AWS inventory")
+	}
+
+	if report.ResourceGraph.Provider != cloud.ProviderAWS {
+		t.Fatalf("expected AWS resource graph, got %q", report.ResourceGraph.Provider)
+	}
+
+	found := false
+	for _, node := range report.ResourceGraph.Nodes {
+		if node.ResourceID == "i-partial123" && node.State == "observed" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Error("expected partial EC2 instance to remain an observed graph node")
+	}
+
+	module := findModule(t, report, "cloud_discovery")
+	if module.Status != checks.ModuleFailed {
+		t.Errorf("expected failed discovery module, got %q", module.Status)
+	}
+}
+
 func TestRunCloudProjectWithoutCollector(t *testing.T) {
 	report := Run(
 		context.Background(),
@@ -419,6 +489,18 @@ func TestRunAWSCloudDiscoveryProducesPublicIPFinding(t *testing.T) {
 
 	if report.CloudInventory.AccountID != "123456789012" {
 		t.Errorf("unexpected account ID: %q", report.CloudInventory.AccountID)
+	}
+
+	if report.ResourceGraph == nil {
+		t.Fatal("expected AWS resource graph in final report")
+	}
+
+	if report.ResourceGraph.Provider != cloud.ProviderAWS {
+		t.Errorf("expected AWS resource graph, got %q", report.ResourceGraph.Provider)
+	}
+
+	if len(report.ResourceGraph.Nodes) == 0 {
+		t.Error("expected AWS resource graph to contain observed nodes")
 	}
 
 	if len(report.CloudInventory.Resources) != 1 {

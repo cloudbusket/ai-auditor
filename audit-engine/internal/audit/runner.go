@@ -8,6 +8,7 @@ import (
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/appsec"
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/checks"
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/cloud"
+	"github.com/cloudbusket/ai-auditor/audit-engine/internal/graph"
 )
 
 // AWSCostAssessor retrieves AWS Cost Optimization Hub recommendations.
@@ -520,6 +521,8 @@ func runCloudDiscovery(
 		checks.RunGCPChecks(report, inventory)
 
 	case cloud.ProviderAWS:
+		resourceGraph := graph.BuildAWS(inventory)
+		report.ResourceGraph = &resourceGraph
 		checks.RunAWSChecks(report, inventory)
 
 	case cloud.ProviderAzure:

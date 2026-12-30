@@ -13,6 +13,8 @@ type findingIdentity struct {
 	Category   string   `json:"category"`
 	RuleID     string   `json:"rule_id"`
 	Asset      string   `json:"asset"`
+	AccountID  string   `json:"account_id,omitempty"`
+	Region     string   `json:"region,omitempty"`
 	Role       string   `json:"role,omitempty"`
 	Members    []string `json:"members,omitempty"`
 	Condition  any      `json:"condition,omitempty"`
@@ -68,6 +70,10 @@ func stableFingerprint(f Finding) string {
 		if identity.KeyName == "" {
 			identity.KeyName = f.Asset
 		}
+
+	case "AWS003", "AWS004":
+		identity.AccountID, _ = f.Evidence["account_id"].(string)
+		identity.Region, _ = f.Evidence["region"].(string)
 
 	case "AWS-IAM004":
 		identity.PolicyARN, _ = f.Evidence["policy_arn"].(string)

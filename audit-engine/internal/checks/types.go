@@ -1,6 +1,7 @@
 package checks
 
 import (
+	"github.com/cloudbusket/ai-auditor/audit-engine/internal/graph"
 	"time"
 
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/cloud"
@@ -98,6 +99,7 @@ type Report struct {
 	Modules                       []ModuleResult                       `json:"modules"`
 	Coverage                      []Coverage                           `json:"coverage"`
 	CloudInventory                *cloud.Inventory                     `json:"cloud_inventory,omitempty"`
+	ResourceGraph                 *graph.Graph                         `json:"resource_graph,omitempty"`
 	AWSCostAssessment             *cloud.AWSCostAssessment             `json:"aws_cost_assessment,omitempty"`
 	AWSComputeOptimizerAssessment *cloud.AWSComputeOptimizerAssessment `json:"aws_compute_optimizer_assessment,omitempty"`
 	AWSIAMAssessment              *cloud.AWSIAMAssessment              `json:"aws_iam_assessment,omitempty"`

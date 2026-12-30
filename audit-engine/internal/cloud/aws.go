@@ -62,6 +62,21 @@ type AWSEC2NetworkAPI interface {
 	) (*ec2.DescribeSubnetsOutput, error)
 }
 
+// AWSEBSAPI provides optional EBS volume and snapshot discovery.
+type AWSEBSAPI interface {
+	DescribeVolumes(
+		ctx context.Context,
+		params *ec2.DescribeVolumesInput,
+		optFns ...func(*ec2.Options),
+	) (*ec2.DescribeVolumesOutput, error)
+
+	DescribeSnapshots(
+		ctx context.Context,
+		params *ec2.DescribeSnapshotsInput,
+		optFns ...func(*ec2.Options),
+	) (*ec2.DescribeSnapshotsOutput, error)
+}
+
 // AWSOrganizationsAPI defines the Organizations operations required by the AWS collector.
 type AWSOrganizationsAPI interface {
 	DescribeOrganization(
@@ -81,6 +96,7 @@ type AWSCollector struct {
 	STSClient           AWSSTSAPI
 	EC2Client           AWSEC2API
 	EC2NetworkClient    AWSEC2NetworkAPI
+	EBSClient           AWSEBSAPI
 	OrganizationsClient AWSOrganizationsAPI
 	Region              string
 }
@@ -113,6 +129,7 @@ func NewAWSCollector(
 		STSClient:           sts.NewFromConfig(cfg),
 		EC2Client:           ec2Client,
 		EC2NetworkClient:    ec2Client,
+		EBSClient:           ec2Client,
 		OrganizationsClient: organizations.NewFromConfig(cfg),
 		Region:              cfg.Region,
 	}, nil
@@ -256,6 +273,7 @@ func (c *AWSCollector) Discover(
 	// Network configuration is optional and independently covered. Preserve
 	// successful EC2 instance discovery when a network API is unavailable.
 	c.discoverEC2Network(ctx, &inv, region)
+	c.discoverEBS(ctx, &inv, region)
 
 	// Organizations is optional for single-account discovery.
 	c.discoverOrganizations(ctx, &inv)
@@ -698,6 +716,249 @@ func awsNetworkACLResource(acl types.NetworkAcl, region string) Resource {
 // discoverOrganizations records optional AWS Organizations discovery coverage.
 // It deliberately does not return an error: single-account discovery must remain
 // usable when Organizations is disabled or inaccessible.
+// discoverEBS collects EBS volumes and account-owned snapshots independently.
+func (c *AWSCollector) discoverEBS(ctx context.Context, inv *Inventory, region string) {
+	if c.EBSClient == nil {
+		for _, category := range []string{"ec2_volumes", "ec2_snapshots"} {
+			now := time.Now().UTC()
+			inv.Coverage = append(inv.Coverage, Coverage{
+				Provider: ProviderAWS, Category: category,
+				Status:    CoverageNotConfigured,
+				Message:   "EBS discovery client is not configured",
+				StartedAt: now, CompletedAt: now,
+			})
+		}
+		return
+	}
+
+	c.discoverEBSVolumes(ctx, inv, region)
+	c.discoverEBSSnapshots(ctx, inv, region)
+}
+
+func (c *AWSCollector) discoverEBSVolumes(ctx context.Context, inv *Inventory, region string) {
+	const category = "ec2_volumes"
+	started := time.Now().UTC()
+	var token *string
+	seen := make(map[string]struct{})
+	var count int64
+
+	for {
+		if token != nil && strings.TrimSpace(*token) != "" {
+			value := strings.TrimSpace(*token)
+			if _, exists := seen[value]; exists {
+				awsNetworkCoverage(inv, category, started, count, nil, true)
+				return
+			}
+			seen[value] = struct{}{}
+		}
+
+		page, err := c.EBSClient.DescribeVolumes(ctx, &ec2.DescribeVolumesInput{
+			NextToken: token,
+		})
+		if err != nil {
+			awsNetworkCoverage(inv, category, started, count, err, false)
+			return
+		}
+		if page == nil {
+			awsNetworkCoverage(inv, category, started, count,
+				fmt.Errorf("DescribeVolumes returned an empty response"), false)
+			return
+		}
+
+		for _, volume := range page.Volumes {
+			id := aws.ToString(volume.VolumeId)
+			if strings.TrimSpace(id) == "" {
+				continue
+			}
+			inv.Resources = append(inv.Resources, awsVolumeResource(volume, region))
+			count++
+		}
+
+		token = page.NextToken
+		if token == nil || strings.TrimSpace(*token) == "" {
+			break
+		}
+	}
+
+	awsNetworkCoverage(inv, category, started, count, nil, false)
+}
+
+func (c *AWSCollector) discoverEBSSnapshots(ctx context.Context, inv *Inventory, region string) {
+	const category = "ec2_snapshots"
+	started := time.Now().UTC()
+	var token *string
+	seen := make(map[string]struct{})
+	var count int64
+
+	for {
+		if token != nil && strings.TrimSpace(*token) != "" {
+			value := strings.TrimSpace(*token)
+			if _, exists := seen[value]; exists {
+				awsNetworkCoverage(inv, category, started, count, nil, true)
+				return
+			}
+			seen[value] = struct{}{}
+		}
+
+		page, err := c.EBSClient.DescribeSnapshots(ctx, &ec2.DescribeSnapshotsInput{
+			OwnerIds:  []string{"self"},
+			NextToken: token,
+		})
+		if err != nil {
+			awsNetworkCoverage(inv, category, started, count, err, false)
+			return
+		}
+		if page == nil {
+			awsNetworkCoverage(inv, category, started, count,
+				fmt.Errorf("DescribeSnapshots returned an empty response"), false)
+			return
+		}
+
+		for _, snapshot := range page.Snapshots {
+			id := aws.ToString(snapshot.SnapshotId)
+			if strings.TrimSpace(id) == "" {
+				continue
+			}
+			inv.Resources = append(inv.Resources, awsSnapshotResource(snapshot, region))
+			count++
+		}
+
+		token = page.NextToken
+		if token == nil || strings.TrimSpace(*token) == "" {
+			break
+		}
+	}
+
+	awsNetworkCoverage(inv, category, started, count, nil, false)
+}
+
+func awsOptionalBool(value *bool) any {
+	if value == nil {
+		return nil
+	}
+	return *value
+}
+
+func awsVolumeResource(volume types.Volume, region string) Resource {
+	id := aws.ToString(volume.VolumeId)
+	labels := make(map[string]string)
+	for _, tag := range volume.Tags {
+		key := aws.ToString(tag.Key)
+		if key != "" {
+			labels[key] = aws.ToString(tag.Value)
+		}
+	}
+
+	attachments := make([]map[string]any, 0, len(volume.Attachments))
+	for _, attachment := range volume.Attachments {
+		attachTime := ""
+		if attachment.AttachTime != nil {
+			attachTime = attachment.AttachTime.UTC().Format(time.RFC3339)
+		}
+		attachments = append(attachments, map[string]any{
+			"instance_id":           aws.ToString(attachment.InstanceId),
+			"device":                aws.ToString(attachment.Device),
+			"state":                 string(attachment.State),
+			"attach_time":           attachTime,
+			"delete_on_termination": awsOptionalBool(attachment.DeleteOnTermination),
+			"volume_id":             aws.ToString(attachment.VolumeId),
+			"associated_resource":   aws.ToString(attachment.AssociatedResource),
+		})
+	}
+
+	createTime := ""
+	if volume.CreateTime != nil {
+		createTime = volume.CreateTime.UTC().Format(time.RFC3339)
+	}
+
+	return Resource{
+		ID: id, Name: id, Type: "aws.ec2.volume",
+		Provider: ProviderAWS, Region: region, Labels: labels,
+		Properties: map[string]any{
+			"volume_id":                  aws.ToString(volume.VolumeId),
+			"size_gib":                   aws.ToInt32(volume.Size),
+			"volume_type":                string(volume.VolumeType),
+			"state":                      string(volume.State),
+			"encrypted":                  awsOptionalBool(volume.Encrypted),
+			"kms_key_id":                 aws.ToString(volume.KmsKeyId),
+			"availability_zone":          aws.ToString(volume.AvailabilityZone),
+			"availability_zone_id":       aws.ToString(volume.AvailabilityZoneId),
+			"create_time":                createTime,
+			"iops":                       aws.ToInt32(volume.Iops),
+			"throughput_mibps":           aws.ToInt32(volume.Throughput),
+			"multi_attach_enabled":       awsOptionalBool(volume.MultiAttachEnabled),
+			"owner_id":                   aws.ToString(volume.OwnerId),
+			"snapshot_id":                aws.ToString(volume.SnapshotId),
+			"source_volume_id":           aws.ToString(volume.SourceVolumeId),
+			"volume_arn":                 aws.ToString(volume.VolumeArn),
+			"volume_initialization_rate": aws.ToInt32(volume.VolumeInitializationRate),
+			"fast_restored":              awsOptionalBool(volume.FastRestored),
+			"outpost_arn":                aws.ToString(volume.OutpostArn),
+			"attachments":                attachments,
+		},
+	}
+}
+
+func awsSnapshotResource(snapshot types.Snapshot, region string) Resource {
+	id := aws.ToString(snapshot.SnapshotId)
+	labels := make(map[string]string)
+	for _, tag := range snapshot.Tags {
+		key := aws.ToString(tag.Key)
+		if key != "" {
+			labels[key] = aws.ToString(tag.Value)
+		}
+	}
+
+	startTime := ""
+	if snapshot.StartTime != nil {
+		startTime = snapshot.StartTime.UTC().Format(time.RFC3339)
+	}
+	completionTime := ""
+	if snapshot.CompletionTime != nil {
+		completionTime = snapshot.CompletionTime.UTC().Format(time.RFC3339)
+	}
+	restoreExpiryTime := ""
+	if snapshot.RestoreExpiryTime != nil {
+		restoreExpiryTime = snapshot.RestoreExpiryTime.UTC().Format(time.RFC3339)
+	}
+
+	associatedKMSKeys := make([]string, 0, len(snapshot.AssociatedKmsKeys))
+	for _, key := range snapshot.AssociatedKmsKeys {
+		if key.KmsKeyId != nil {
+			associatedKMSKeys = append(associatedKMSKeys, aws.ToString(key.KmsKeyId))
+		}
+	}
+
+	return Resource{
+		ID: id, Name: id, Type: "aws.ec2.snapshot",
+		Provider: ProviderAWS, Region: region, Labels: labels,
+		Properties: map[string]any{
+			"snapshot_id":                 aws.ToString(snapshot.SnapshotId),
+			"volume_id":                   aws.ToString(snapshot.VolumeId),
+			"state":                       string(snapshot.State),
+			"state_message":               aws.ToString(snapshot.StateMessage),
+			"progress":                    aws.ToString(snapshot.Progress),
+			"encrypted":                   awsOptionalBool(snapshot.Encrypted),
+			"kms_key_id":                  aws.ToString(snapshot.KmsKeyId),
+			"associated_kms_keys":         associatedKMSKeys,
+			"data_encryption_key_id":      aws.ToString(snapshot.DataEncryptionKeyId),
+			"start_time":                  startTime,
+			"completion_time":             completionTime,
+			"restore_expiry_time":         restoreExpiryTime,
+			"volume_size_gib":             aws.ToInt32(snapshot.VolumeSize),
+			"full_snapshot_size_bytes":    aws.ToInt64(snapshot.FullSnapshotSizeInBytes),
+			"completion_duration_minutes": aws.ToInt32(snapshot.CompletionDurationMinutes),
+			"description":                 aws.ToString(snapshot.Description),
+			"owner_id":                    aws.ToString(snapshot.OwnerId),
+			"owner_alias":                 aws.ToString(snapshot.OwnerAlias),
+			"storage_tier":                string(snapshot.StorageTier),
+			"transfer_type":               string(snapshot.TransferType),
+			"availability_zone":           aws.ToString(snapshot.AvailabilityZone),
+			"outpost_arn":                 aws.ToString(snapshot.OutpostArn),
+		},
+	}
+}
+
 func (c *AWSCollector) discoverOrganizations(ctx context.Context, inv *Inventory) {
 	metadataStarted := time.Now().UTC()
 	if c.OrganizationsClient == nil {

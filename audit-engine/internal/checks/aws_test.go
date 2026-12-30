@@ -23,6 +23,432 @@ func awsTestInventory(status cloud.CoverageStatus) cloud.Inventory {
 	}
 }
 
+func awsEBSTestInventory(encrypted any, includeEncryption bool) cloud.Inventory {
+	properties := map[string]any{
+		"size_gib":    int32(30),
+		"volume_type": "gp3",
+		"state":       "in-use",
+		"kms_key_id":  "",
+		"snapshot_id": "snap-0123456789abcdef0",
+		"attachments": []map[string]any{{"instance_id": "i-0123456789abcdef0", "state": "attached"}},
+	}
+
+	if includeEncryption {
+		properties["encrypted"] = encrypted
+	}
+
+	return cloud.Inventory{
+		Provider:  cloud.ProviderAWS,
+		AccountID: "123456789012",
+		Resources: []cloud.Resource{
+			{
+				ID:         "vol-0123456789abcdef0",
+				Name:       "test-volume",
+				Type:       "aws.ec2.volume",
+				Provider:   cloud.ProviderAWS,
+				Region:     "eu-north-1",
+				Zone:       "eu-north-1b",
+				Properties: properties,
+			},
+		},
+		Coverage: []cloud.Coverage{
+			{
+				Provider: cloud.ProviderAWS,
+				Category: "ec2_volumes",
+				Status:   cloud.CoverageCompleted,
+			},
+		},
+	}
+}
+
+func TestRunAWSChecksUnencryptedEBSVolume(t *testing.T) {
+	inv := awsEBSTestInventory(false, true)
+
+	// Network discovery is deliberately incomplete. EBS must still run.
+	inv.Coverage = append(inv.Coverage, cloud.Coverage{
+		Provider: cloud.ProviderAWS,
+		Category: "ec2_instances",
+		Status:   cloud.CoveragePermissionDenied,
+	})
+
+	report := NewReport()
+	RunAWSChecks(&report, inv)
+
+	if got := countAWSFinding(report, "AWS003"); got != 1 {
+		t.Fatalf("expected one AWS003 finding despite incomplete network coverage; got %d: %+v",
+			got, report.Findings)
+	}
+
+	var finding *Finding
+	for i := range report.Findings {
+		if report.Findings[i].ID == "AWS003" {
+			finding = &report.Findings[i]
+			break
+		}
+	}
+
+	if finding == nil {
+		t.Fatal("AWS003 finding not found")
+	}
+
+	if finding.Category != "storage_security" {
+		t.Errorf("unexpected category: %q", finding.Category)
+	}
+	if finding.Asset != "vol-0123456789abcdef0" {
+		t.Errorf("unexpected asset: %q", finding.Asset)
+	}
+	if finding.Status != StatusWarning || finding.Severity != "high" {
+		t.Errorf("unexpected status/severity: %q/%q", finding.Status, finding.Severity)
+	}
+	if finding.Fingerprint == "" {
+		t.Error("expected stable fingerprint")
+	}
+	if finding.Evidence["encrypted"] != false {
+		t.Errorf("expected explicit unencrypted evidence, got %#v", finding.Evidence["encrypted"])
+	}
+	if finding.Evidence["account_id"] != "123456789012" {
+		t.Errorf("unexpected account evidence: %#v", finding.Evidence["account_id"])
+	}
+	if finding.Evidence["region"] != "eu-north-1" {
+		t.Errorf("unexpected region evidence: %#v", finding.Evidence["region"])
+	}
+	if finding.Evidence["encryption_evidence_source"] != "DescribeVolumes" {
+		t.Errorf("unexpected encryption evidence source: %#v",
+			finding.Evidence["encryption_evidence_source"])
+	}
+	if report.Summary.Warnings != 1 {
+		t.Errorf("expected one warning, got %d", report.Summary.Warnings)
+	}
+}
+
+func TestRunAWSChecksUnencryptedEBSDuplicateIdentityFailsClosed(t *testing.T) {
+	inv := awsEBSTestInventory(false, true)
+
+	duplicate := inv.Resources[0]
+	duplicate.Properties = map[string]any{
+		"encrypted": true,
+	}
+	inv.Resources = append(inv.Resources, duplicate)
+
+	report := NewReport()
+	RunAWSChecks(&report, inv)
+
+	if got := countAWSFinding(report, "AWS003"); got != 0 {
+		t.Errorf("expected duplicate volume identity to fail closed, got %d", got)
+	}
+}
+
+func TestRunAWSChecksEBSUnknownAndEncryptedStates(t *testing.T) {
+	tests := []struct {
+		name            string
+		encrypted       any
+		includeProperty bool
+		wantFinding     bool
+	}{
+		{name: "encrypted", encrypted: true, includeProperty: true},
+		{name: "unencrypted", encrypted: false, includeProperty: true, wantFinding: true},
+		{name: "missing encryption property"},
+		{name: "nil encryption", encrypted: nil, includeProperty: true},
+		{name: "invalid encryption type", encrypted: "false", includeProperty: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inv := awsEBSTestInventory(tt.encrypted, tt.includeProperty)
+			report := NewReport()
+
+			RunAWSChecks(&report, inv)
+
+			want := 0
+			if tt.wantFinding {
+				want = 1
+			}
+			if got := countAWSFinding(report, "AWS003"); got != want {
+				t.Errorf("expected %d AWS003 findings, got %d: %+v",
+					want, got, report.Findings)
+			}
+		})
+	}
+}
+
+func TestRunAWSChecksEBSRequiresCompleteCoverage(t *testing.T) {
+	tests := []struct {
+		name   string
+		status cloud.CoverageStatus
+	}{
+		{name: "partial", status: cloud.CoveragePartial},
+		{name: "permission denied", status: cloud.CoveragePermissionDenied},
+		{name: "API disabled", status: cloud.CoverageAPIDisabled},
+		{name: "not configured", status: cloud.CoverageNotConfigured},
+		{name: "error", status: cloud.CoverageError},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inv := awsEBSTestInventory(false, true)
+			inv.Coverage[0].Status = tt.status
+
+			report := NewReport()
+			RunAWSChecks(&report, inv)
+
+			if got := countAWSFinding(report, "AWS003"); got != 0 {
+				t.Errorf("expected no AWS003 finding with %s coverage, got %d",
+					tt.status, got)
+			}
+		})
+	}
+
+	t.Run("missing coverage", func(t *testing.T) {
+		inv := awsEBSTestInventory(false, true)
+		inv.Coverage = nil
+
+		report := NewReport()
+		RunAWSChecks(&report, inv)
+
+		if got := countAWSFinding(report, "AWS003"); got != 0 {
+			t.Errorf("expected no AWS003 finding without coverage, got %d", got)
+		}
+	})
+}
+
+func TestRunAWSChecksEBSFingerprintStabilityAndScope(t *testing.T) {
+	firstInventory := awsEBSTestInventory(false, true)
+	secondInventory := awsEBSTestInventory(false, true)
+
+	// Mutable measurements must not change finding identity.
+	secondInventory.Resources[0].Properties["size_gib"] = int32(100)
+	secondInventory.Resources[0].Properties["state"] = "available"
+
+	firstReport := NewReport()
+	secondReport := NewReport()
+	RunAWSChecks(&firstReport, firstInventory)
+	RunAWSChecks(&secondReport, secondInventory)
+
+	if countAWSFinding(firstReport, "AWS003") != 1 ||
+		countAWSFinding(secondReport, "AWS003") != 1 {
+		t.Fatal("expected one AWS003 finding in both reports")
+	}
+
+	first := firstReport.Findings[0]
+	second := secondReport.Findings[0]
+	if first.Fingerprint != second.Fingerprint {
+		t.Errorf("fingerprint changed with mutable evidence: %q != %q",
+			first.Fingerprint, second.Fingerprint)
+	}
+
+	otherAccount := awsEBSTestInventory(false, true)
+	otherAccount.AccountID = "210987654321"
+
+	otherRegion := awsEBSTestInventory(false, true)
+	otherRegion.Resources[0].Region = "us-east-1"
+
+	accountReport := NewReport()
+	regionReport := NewReport()
+	RunAWSChecks(&accountReport, otherAccount)
+	RunAWSChecks(&regionReport, otherRegion)
+
+	if accountReport.Findings[0].Fingerprint == first.Fingerprint {
+		t.Error("expected account change to alter fingerprint")
+	}
+	if regionReport.Findings[0].Fingerprint == first.Fingerprint {
+		t.Error("expected region change to alter fingerprint")
+	}
+}
+
+func TestRunAWSChecksUnattachedEBSVolume(t *testing.T) {
+	inv := awsEBSTestInventory(true, true)
+	properties := inv.Resources[0].Properties
+	properties["state"] = "available"
+	properties["availability_zone"] = "eu-north-1b"
+	properties["create_time"] = "2026-12-01T10:00:00Z"
+
+	report := NewReport()
+	RunAWSChecks(&report, inv)
+
+	if got := countAWSFinding(report, "AWS004"); got != 1 {
+		t.Fatalf("expected one AWS004 finding, got %d: %+v", got, report.Findings)
+	}
+
+	var finding *Finding
+	for i := range report.Findings {
+		if report.Findings[i].ID == "AWS004" {
+			finding = &report.Findings[i]
+			break
+		}
+	}
+	if finding == nil {
+		t.Fatal("AWS004 finding not found")
+	}
+
+	if finding.Category != "storage_cost" {
+		t.Errorf("unexpected category: %q", finding.Category)
+	}
+	if finding.Severity != "low" || finding.Status != StatusWarning {
+		t.Errorf("unexpected status/severity: %q/%q", finding.Status, finding.Severity)
+	}
+	if finding.Asset != "vol-0123456789abcdef0" {
+		t.Errorf("unexpected asset: %q", finding.Asset)
+	}
+	if finding.Fingerprint == "" {
+		t.Error("expected stable fingerprint")
+	}
+	if finding.Evidence["state"] != "available" {
+		t.Errorf("unexpected state evidence: %#v", finding.Evidence["state"])
+	}
+	if finding.Evidence["availability_zone"] != "eu-north-1b" {
+		t.Errorf("unexpected AZ evidence: %#v", finding.Evidence["availability_zone"])
+	}
+	if finding.Evidence["size_gib"] != int32(30) {
+		t.Errorf("unexpected size evidence: %#v", finding.Evidence["size_gib"])
+	}
+	if finding.Evidence["evidence_source"] != "DescribeVolumes" {
+		t.Errorf("unexpected evidence source: %#v", finding.Evidence["evidence_source"])
+	}
+	if countAWSFinding(report, "AWS003") != 0 {
+		t.Error("encrypted unattached volume must not produce AWS003")
+	}
+}
+
+func TestRunAWSChecksUnattachedEBSRequiresExplicitAvailableState(t *testing.T) {
+	tests := []struct {
+		name      string
+		state     any
+		wantCount int
+	}{
+		{name: "available", state: "available", wantCount: 1},
+		{name: "in use", state: "in-use"},
+		{name: "creating", state: "creating"},
+		{name: "deleting", state: "deleting"},
+		{name: "deleted", state: "deleted"},
+		{name: "empty", state: ""},
+		{name: "missing"},
+		{name: "nil", state: nil},
+		{name: "invalid type", state: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inv := awsEBSTestInventory(true, true)
+			if tt.name == "missing" {
+				delete(inv.Resources[0].Properties, "state")
+			} else {
+				inv.Resources[0].Properties["state"] = tt.state
+			}
+
+			report := NewReport()
+			RunAWSChecks(&report, inv)
+
+			if got := countAWSFinding(report, "AWS004"); got != tt.wantCount {
+				t.Errorf("expected %d AWS004 findings, got %d",
+					tt.wantCount, got)
+			}
+		})
+	}
+}
+
+func TestRunAWSChecksUnattachedEBSRequiresCompleteCoverage(t *testing.T) {
+	statuses := []cloud.CoverageStatus{
+		cloud.CoveragePartial,
+		cloud.CoveragePermissionDenied,
+		cloud.CoverageAPIDisabled,
+		cloud.CoverageNotConfigured,
+		cloud.CoverageError,
+	}
+
+	for _, status := range statuses {
+		t.Run(string(status), func(t *testing.T) {
+			inv := awsEBSTestInventory(true, true)
+			inv.Resources[0].Properties["state"] = "available"
+			inv.Coverage[0].Status = status
+
+			report := NewReport()
+			RunAWSChecks(&report, inv)
+
+			if got := countAWSFinding(report, "AWS004"); got != 0 {
+				t.Errorf("expected no AWS004 with %s coverage, got %d",
+					status, got)
+			}
+		})
+	}
+
+	t.Run("missing coverage", func(t *testing.T) {
+		inv := awsEBSTestInventory(true, true)
+		inv.Resources[0].Properties["state"] = "available"
+		inv.Coverage = nil
+
+		report := NewReport()
+		RunAWSChecks(&report, inv)
+
+		if got := countAWSFinding(report, "AWS004"); got != 0 {
+			t.Errorf("expected no AWS004 without coverage, got %d", got)
+		}
+	})
+}
+
+func TestRunAWSChecksUnattachedEBSDuplicateIdentityFailsClosed(t *testing.T) {
+	inv := awsEBSTestInventory(true, true)
+	inv.Resources[0].Properties["state"] = "available"
+
+	duplicate := inv.Resources[0]
+	duplicate.Properties = map[string]any{
+		"state": "in-use",
+	}
+	inv.Resources = append(inv.Resources, duplicate)
+
+	report := NewReport()
+	RunAWSChecks(&report, inv)
+
+	if got := countAWSFinding(report, "AWS004"); got != 0 {
+		t.Errorf("expected duplicate volume identity to fail closed, got %d", got)
+	}
+}
+
+func TestRunAWSChecksUnattachedEBSFingerprintStabilityAndScope(t *testing.T) {
+	firstInventory := awsEBSTestInventory(true, true)
+	firstInventory.Resources[0].Properties["state"] = "available"
+
+	secondInventory := awsEBSTestInventory(true, true)
+	secondInventory.Resources[0].Properties["state"] = "available"
+	secondInventory.Resources[0].Properties["size_gib"] = int32(100)
+
+	firstReport := NewReport()
+	secondReport := NewReport()
+	RunAWSChecks(&firstReport, firstInventory)
+	RunAWSChecks(&secondReport, secondInventory)
+
+	if countAWSFinding(firstReport, "AWS004") != 1 ||
+		countAWSFinding(secondReport, "AWS004") != 1 {
+		t.Fatal("expected one AWS004 finding in both reports")
+	}
+
+	first := firstReport.Findings[0]
+	second := secondReport.Findings[0]
+	if first.Fingerprint != second.Fingerprint {
+		t.Errorf("fingerprint changed with mutable evidence: %q != %q",
+			first.Fingerprint, second.Fingerprint)
+	}
+
+	otherAccount := awsEBSTestInventory(true, true)
+	otherAccount.Resources[0].Properties["state"] = "available"
+	otherAccount.AccountID = "210987654321"
+
+	otherRegion := awsEBSTestInventory(true, true)
+	otherRegion.Resources[0].Properties["state"] = "available"
+	otherRegion.Resources[0].Region = "us-east-1"
+
+	accountReport := NewReport()
+	regionReport := NewReport()
+	RunAWSChecks(&accountReport, otherAccount)
+	RunAWSChecks(&regionReport, otherRegion)
+
+	if accountReport.Findings[0].Fingerprint == first.Fingerprint {
+		t.Error("expected account change to alter fingerprint")
+	}
+	if regionReport.Findings[0].Fingerprint == first.Fingerprint {
+		t.Error("expected region change to alter fingerprint")
+	}
+}
+
 func TestRunAWSChecksPublicIP(t *testing.T) {
 	inv := awsTestInventory(cloud.CoverageCompleted)
 	inv.Resources = []cloud.Resource{

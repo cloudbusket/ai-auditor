@@ -129,6 +129,47 @@ func awsNetworkTestToken(token *string) string {
 	return *token
 }
 
+type mockAWSEBS struct {
+	volumePages    map[string]*ec2.DescribeVolumesOutput
+	snapshotPages  map[string]*ec2.DescribeSnapshotsOutput
+	volumeErrors   map[string]error
+	snapshotErrors map[string]error
+	volumeCalls    int
+	snapshotCalls  int
+	volumeTokens   []string
+	snapshotTokens []string
+	snapshotOwners [][]string
+}
+
+func (m *mockAWSEBS) DescribeVolumes(
+	_ context.Context,
+	input *ec2.DescribeVolumesInput,
+	_ ...func(*ec2.Options),
+) (*ec2.DescribeVolumesOutput, error) {
+	m.volumeCalls++
+	token := awsNetworkTestToken(input.NextToken)
+	m.volumeTokens = append(m.volumeTokens, token)
+	if err := m.volumeErrors[token]; err != nil {
+		return nil, err
+	}
+	return m.volumePages[token], nil
+}
+
+func (m *mockAWSEBS) DescribeSnapshots(
+	_ context.Context,
+	input *ec2.DescribeSnapshotsInput,
+	_ ...func(*ec2.Options),
+) (*ec2.DescribeSnapshotsOutput, error) {
+	m.snapshotCalls++
+	token := awsNetworkTestToken(input.NextToken)
+	m.snapshotTokens = append(m.snapshotTokens, token)
+	m.snapshotOwners = append(m.snapshotOwners, append([]string(nil), input.OwnerIds...))
+	if err := m.snapshotErrors[token]; err != nil {
+		return nil, err
+	}
+	return m.snapshotPages[token], nil
+}
+
 type mockAWSOrganizations struct {
 	organizationOutput *organizations.DescribeOrganizationOutput
 	describeErr        error
@@ -172,6 +213,458 @@ func findAWSCoverage(inventory Inventory, category string) (Coverage, bool) {
 		}
 	}
 	return Coverage{}, false
+}
+
+func TestAWSCollectorDiscoverEBSResourcesWithPagination(t *testing.T) {
+	next := "page-2"
+
+	ebsMock := &mockAWSEBS{
+		volumePages: map[string]*ec2.DescribeVolumesOutput{
+			"": {
+				Volumes: []ec2types.Volume{
+					{
+						VolumeId:         aws.String("vol-001"),
+						Size:             aws.Int32(100),
+						VolumeType:       ec2types.VolumeTypeGp3,
+						State:            ec2types.VolumeStateInUse,
+						Encrypted:        aws.Bool(true),
+						KmsKeyId:         aws.String("arn:aws:kms:eu-north-1:123456789012:key/test-key"),
+						AvailabilityZone: aws.String("eu-north-1a"),
+						Tags: []ec2types.Tag{
+							{Key: aws.String("Environment"), Value: aws.String("production")},
+						},
+						Attachments: []ec2types.VolumeAttachment{
+							{
+								VolumeId:            aws.String("vol-001"),
+								InstanceId:          aws.String("i-001"),
+								Device:              aws.String("/dev/sda1"),
+								State:               ec2types.VolumeAttachmentStateAttached,
+								DeleteOnTermination: aws.Bool(true),
+							},
+						},
+					},
+				},
+				NextToken: &next,
+			},
+			"page-2": {
+				Volumes: []ec2types.Volume{
+					{
+						VolumeId:   aws.String("vol-002"),
+						Size:       aws.Int32(50),
+						VolumeType: ec2types.VolumeTypeGp3,
+						State:      ec2types.VolumeStateAvailable,
+					},
+				},
+			},
+		},
+		snapshotPages: map[string]*ec2.DescribeSnapshotsOutput{
+			"": {
+				Snapshots: []ec2types.Snapshot{
+					{
+						SnapshotId: aws.String("snap-001"),
+						VolumeId:   aws.String("vol-001"),
+						State:      ec2types.SnapshotStateCompleted,
+						Encrypted:  aws.Bool(true),
+						KmsKeyId:   aws.String("arn:aws:kms:eu-north-1:123456789012:key/snapshot-key"),
+						AssociatedKmsKeys: []ec2types.AssociatedKmsKey{
+							{KmsKeyId: aws.String("arn:aws:kms:eu-north-1:123456789012:key/associated-key")},
+						},
+						VolumeSize: aws.Int32(100),
+						Tags: []ec2types.Tag{
+							{Key: aws.String("Backup"), Value: aws.String("daily")},
+						},
+					},
+				},
+				NextToken: &next,
+			},
+			"page-2": {
+				Snapshots: []ec2types.Snapshot{
+					{
+						SnapshotId: aws.String("snap-002"),
+						VolumeId:   aws.String("vol-002"),
+						State:      ec2types.SnapshotStateCompleted,
+					},
+				},
+			},
+		},
+		volumeErrors:   map[string]error{},
+		snapshotErrors: map[string]error{},
+	}
+
+	collector := &AWSCollector{EBSClient: ebsMock}
+	inventory := Inventory{Provider: ProviderAWS}
+
+	collector.discoverEBS(context.Background(), &inventory, "eu-north-1")
+
+	if ebsMock.volumeCalls != 2 || ebsMock.snapshotCalls != 2 {
+		t.Fatalf("EBS calls = volumes:%d snapshots:%d, want 2 each",
+			ebsMock.volumeCalls, ebsMock.snapshotCalls)
+	}
+
+	if len(ebsMock.volumeTokens) != 2 ||
+		ebsMock.volumeTokens[0] != "" ||
+		ebsMock.volumeTokens[1] != "page-2" {
+		t.Errorf("volume pagination tokens = %v, want [ page-2]", ebsMock.volumeTokens)
+	}
+
+	if len(ebsMock.snapshotTokens) != 2 ||
+		ebsMock.snapshotTokens[0] != "" ||
+		ebsMock.snapshotTokens[1] != "page-2" {
+		t.Errorf("snapshot pagination tokens = %v, want [ page-2]", ebsMock.snapshotTokens)
+	}
+
+	if len(ebsMock.snapshotOwners) != 2 {
+		t.Fatalf("snapshot owner filters recorded = %d, want 2", len(ebsMock.snapshotOwners))
+	}
+	for i, owners := range ebsMock.snapshotOwners {
+		if len(owners) != 1 || owners[0] != "self" {
+			t.Errorf("snapshot request %d OwnerIds = %v, want [self]", i+1, owners)
+		}
+	}
+
+	if len(inventory.Resources) != 4 {
+		t.Fatalf("resources = %d, want 4", len(inventory.Resources))
+	}
+
+	resources := make(map[string]Resource, len(inventory.Resources))
+	for _, resource := range inventory.Resources {
+		resources[resource.ID] = resource
+		if resource.Provider != ProviderAWS || resource.Region != "eu-north-1" {
+			t.Errorf("%s provider/region = %q/%q, want aws/eu-north-1",
+				resource.ID, resource.Provider, resource.Region)
+		}
+	}
+
+	volume, found := resources["vol-001"]
+	if !found {
+		t.Fatal("first-page volume vol-001 was not collected")
+	}
+	if volume.Type != "aws.ec2.volume" {
+		t.Errorf("volume type = %q, want aws.ec2.volume", volume.Type)
+	}
+	if volume.Labels["Environment"] != "production" {
+		t.Errorf("volume Environment tag = %q, want production", volume.Labels["Environment"])
+	}
+	if volume.Properties["size_gib"] != int32(100) {
+		t.Errorf("volume size_gib = %v, want 100", volume.Properties["size_gib"])
+	}
+	attachments, ok := volume.Properties["attachments"].([]map[string]any)
+	if !ok || len(attachments) != 1 {
+		t.Fatalf("volume attachments = %#v, want one normalized attachment", volume.Properties["attachments"])
+	}
+	if attachments[0]["instance_id"] != "i-001" ||
+		attachments[0]["device"] != "/dev/sda1" ||
+		attachments[0]["delete_on_termination"] != true {
+		t.Errorf("volume attachment metadata = %#v", attachments[0])
+	}
+
+	snapshot, found := resources["snap-001"]
+	if !found {
+		t.Fatal("first-page snapshot snap-001 was not collected")
+	}
+	if snapshot.Type != "aws.ec2.snapshot" {
+		t.Errorf("snapshot type = %q, want aws.ec2.snapshot", snapshot.Type)
+	}
+	if snapshot.Labels["Backup"] != "daily" {
+		t.Errorf("snapshot Backup tag = %q, want daily", snapshot.Labels["Backup"])
+	}
+	if snapshot.Properties["encrypted"] != true {
+		t.Errorf("snapshot encrypted = %v, want true", snapshot.Properties["encrypted"])
+	}
+	associatedKeys, ok := snapshot.Properties["associated_kms_keys"].([]string)
+	if !ok || len(associatedKeys) != 1 ||
+		associatedKeys[0] != "arn:aws:kms:eu-north-1:123456789012:key/associated-key" {
+		t.Errorf("snapshot associated_kms_keys = %#v", snapshot.Properties["associated_kms_keys"])
+	}
+
+	for _, category := range []string{"ec2_volumes", "ec2_snapshots"} {
+		coverage, found := findAWSCoverage(inventory, category)
+		if !found {
+			t.Errorf("%s coverage not found", category)
+			continue
+		}
+		if coverage.Status != CoverageCompleted {
+			t.Errorf("%s status = %q, want %q", category, coverage.Status, CoverageCompleted)
+		}
+		if coverage.ResourceCount != 2 {
+			t.Errorf("%s resource count = %d, want 2", category, coverage.ResourceCount)
+		}
+	}
+}
+
+func TestAWSVolumeAndSnapshotResourcePreserveOptionalBooleans(t *testing.T) {
+	volume := awsVolumeResource(ec2types.Volume{
+		VolumeId:           aws.String("vol-optional-bools"),
+		Encrypted:          aws.Bool(true),
+		MultiAttachEnabled: aws.Bool(false),
+		FastRestored:       nil,
+		Attachments: []ec2types.VolumeAttachment{
+			{
+				InstanceId:          aws.String("i-optional-bools"),
+				DeleteOnTermination: nil,
+			},
+		},
+	}, "eu-north-1")
+
+	if volume.Properties["encrypted"] != true {
+		t.Errorf("volume encrypted = %#v, want true", volume.Properties["encrypted"])
+	}
+	if volume.Properties["multi_attach_enabled"] != false {
+		t.Errorf("volume multi_attach_enabled = %#v, want false", volume.Properties["multi_attach_enabled"])
+	}
+	if volume.Properties["fast_restored"] != nil {
+		t.Errorf("volume fast_restored = %#v, want nil for unknown", volume.Properties["fast_restored"])
+	}
+
+	attachments, ok := volume.Properties["attachments"].([]map[string]any)
+	if !ok || len(attachments) != 1 {
+		t.Fatalf("volume attachments = %#v, want one attachment", volume.Properties["attachments"])
+	}
+	if attachments[0]["delete_on_termination"] != nil {
+		t.Errorf("attachment delete_on_termination = %#v, want nil for unknown",
+			attachments[0]["delete_on_termination"])
+	}
+
+	snapshot := awsSnapshotResource(ec2types.Snapshot{
+		SnapshotId: aws.String("snap-optional-bools"),
+		Encrypted:  nil,
+	}, "eu-north-1")
+
+	if snapshot.Properties["encrypted"] != nil {
+		t.Errorf("snapshot encrypted = %#v, want nil for unknown", snapshot.Properties["encrypted"])
+	}
+}
+
+func TestAWSCollectorDiscoverEBSFailureIsolationAndPartialResults(t *testing.T) {
+	next := "page-2"
+
+	t.Run("snapshot failure does not block volumes", func(t *testing.T) {
+		ebsMock := &mockAWSEBS{
+			volumePages: map[string]*ec2.DescribeVolumesOutput{
+				"": {
+					Volumes: []ec2types.Volume{
+						{VolumeId: aws.String("vol-success")},
+					},
+				},
+			},
+			snapshotPages: map[string]*ec2.DescribeSnapshotsOutput{},
+			volumeErrors:  map[string]error{},
+			snapshotErrors: map[string]error{
+				"": &smithy.GenericAPIError{Code: "AccessDenied", Message: "snapshot access denied"},
+			},
+		}
+
+		collector := &AWSCollector{EBSClient: ebsMock}
+		inventory := Inventory{Provider: ProviderAWS}
+		collector.discoverEBS(context.Background(), &inventory, "eu-north-1")
+
+		if len(inventory.Resources) != 1 || inventory.Resources[0].ID != "vol-success" {
+			t.Fatalf("resources = %#v, want successfully collected vol-success", inventory.Resources)
+		}
+
+		volumeCoverage, found := findAWSCoverage(inventory, "ec2_volumes")
+		if !found || volumeCoverage.Status != CoverageCompleted || volumeCoverage.ResourceCount != 1 {
+			t.Errorf("volume coverage = %#v, want completed with count 1", volumeCoverage)
+		}
+
+		snapshotCoverage, found := findAWSCoverage(inventory, "ec2_snapshots")
+		if !found || snapshotCoverage.Status != CoveragePermissionDenied {
+			t.Errorf("snapshot coverage = %#v, want permission_denied", snapshotCoverage)
+		}
+
+		if ebsMock.volumeCalls != 1 || ebsMock.snapshotCalls != 1 {
+			t.Errorf("calls = volumes:%d snapshots:%d, want 1 each",
+				ebsMock.volumeCalls, ebsMock.snapshotCalls)
+		}
+	})
+
+	t.Run("later volume page failure preserves first page and snapshots complete", func(t *testing.T) {
+		ebsMock := &mockAWSEBS{
+			volumePages: map[string]*ec2.DescribeVolumesOutput{
+				"": {
+					Volumes:   []ec2types.Volume{{VolumeId: aws.String("vol-first-page")}},
+					NextToken: &next,
+				},
+			},
+			snapshotPages: map[string]*ec2.DescribeSnapshotsOutput{
+				"": {
+					Snapshots: []ec2types.Snapshot{
+						{SnapshotId: aws.String("snap-independent")},
+					},
+				},
+			},
+			volumeErrors: map[string]error{
+				"page-2": errors.New("volume page failed"),
+			},
+			snapshotErrors: map[string]error{},
+		}
+
+		collector := &AWSCollector{EBSClient: ebsMock}
+		inventory := Inventory{Provider: ProviderAWS}
+		collector.discoverEBS(context.Background(), &inventory, "eu-north-1")
+
+		resourceIDs := make(map[string]bool)
+		for _, resource := range inventory.Resources {
+			resourceIDs[resource.ID] = true
+		}
+		if !resourceIDs["vol-first-page"] || !resourceIDs["snap-independent"] {
+			t.Errorf("resources = %#v, want first-page volume and independent snapshot", resourceIDs)
+		}
+
+		volumeCoverage, found := findAWSCoverage(inventory, "ec2_volumes")
+		if !found || volumeCoverage.Status != CoveragePartial || volumeCoverage.ResourceCount != 1 {
+			t.Errorf("volume coverage = %#v, want partial with count 1", volumeCoverage)
+		}
+
+		snapshotCoverage, found := findAWSCoverage(inventory, "ec2_snapshots")
+		if !found || snapshotCoverage.Status != CoverageCompleted || snapshotCoverage.ResourceCount != 1 {
+			t.Errorf("snapshot coverage = %#v, want completed with count 1", snapshotCoverage)
+		}
+
+		if ebsMock.volumeCalls != 2 || ebsMock.snapshotCalls != 1 {
+			t.Errorf("calls = volumes:%d snapshots:%d, want 2/1",
+				ebsMock.volumeCalls, ebsMock.snapshotCalls)
+		}
+	})
+}
+
+func TestAWSCollectorDiscoverEBSNilResponsesAndRepeatedTokens(t *testing.T) {
+	t.Run("nil volume response does not block snapshots", func(t *testing.T) {
+		ebsMock := &mockAWSEBS{
+			volumePages: map[string]*ec2.DescribeVolumesOutput{
+				"": nil,
+			},
+			snapshotPages: map[string]*ec2.DescribeSnapshotsOutput{
+				"": {
+					Snapshots: []ec2types.Snapshot{
+						{SnapshotId: aws.String("snap-after-nil-volume")},
+					},
+				},
+			},
+			volumeErrors:   map[string]error{},
+			snapshotErrors: map[string]error{},
+		}
+
+		collector := &AWSCollector{EBSClient: ebsMock}
+		inventory := Inventory{Provider: ProviderAWS}
+		collector.discoverEBS(context.Background(), &inventory, "eu-north-1")
+
+		if len(inventory.Resources) != 1 || inventory.Resources[0].ID != "snap-after-nil-volume" {
+			t.Errorf("resources = %#v, want independently collected snapshot", inventory.Resources)
+		}
+
+		volumeCoverage, found := findAWSCoverage(inventory, "ec2_volumes")
+		if !found || volumeCoverage.Status != CoverageError {
+			t.Errorf("volume coverage = %#v, want error", volumeCoverage)
+		}
+
+		snapshotCoverage, found := findAWSCoverage(inventory, "ec2_snapshots")
+		if !found || snapshotCoverage.Status != CoverageCompleted || snapshotCoverage.ResourceCount != 1 {
+			t.Errorf("snapshot coverage = %#v, want completed with count 1", snapshotCoverage)
+		}
+	})
+
+	t.Run("nil snapshot response preserves volumes", func(t *testing.T) {
+		ebsMock := &mockAWSEBS{
+			volumePages: map[string]*ec2.DescribeVolumesOutput{
+				"": {
+					Volumes: []ec2types.Volume{
+						{VolumeId: aws.String("vol-before-nil-snapshot")},
+					},
+				},
+			},
+			snapshotPages:  map[string]*ec2.DescribeSnapshotsOutput{"": nil},
+			volumeErrors:   map[string]error{},
+			snapshotErrors: map[string]error{},
+		}
+
+		collector := &AWSCollector{EBSClient: ebsMock}
+		inventory := Inventory{Provider: ProviderAWS}
+		collector.discoverEBS(context.Background(), &inventory, "eu-north-1")
+
+		if len(inventory.Resources) != 1 || inventory.Resources[0].ID != "vol-before-nil-snapshot" {
+			t.Errorf("resources = %#v, want independently collected volume", inventory.Resources)
+		}
+
+		snapshotCoverage, found := findAWSCoverage(inventory, "ec2_snapshots")
+		if !found || snapshotCoverage.Status != CoverageError {
+			t.Errorf("snapshot coverage = %#v, want error", snapshotCoverage)
+		}
+	})
+
+	t.Run("repeated volume token stops with partial coverage", func(t *testing.T) {
+		repeated := "repeat"
+
+		ebsMock := &mockAWSEBS{
+			volumePages: map[string]*ec2.DescribeVolumesOutput{
+				"": {
+					Volumes:   []ec2types.Volume{{VolumeId: aws.String("vol-first-page")}},
+					NextToken: &repeated,
+				},
+				"repeat": {
+					Volumes:   []ec2types.Volume{{VolumeId: aws.String("vol-second-page")}},
+					NextToken: &repeated,
+				},
+			},
+			snapshotPages:  map[string]*ec2.DescribeSnapshotsOutput{"": {}},
+			volumeErrors:   map[string]error{},
+			snapshotErrors: map[string]error{},
+		}
+
+		collector := &AWSCollector{EBSClient: ebsMock}
+		inventory := Inventory{Provider: ProviderAWS}
+		collector.discoverEBS(context.Background(), &inventory, "eu-north-1")
+
+		if ebsMock.volumeCalls != 2 {
+			t.Errorf("volume calls = %d, want 2", ebsMock.volumeCalls)
+		}
+
+		volumeCoverage, found := findAWSCoverage(inventory, "ec2_volumes")
+		if !found || volumeCoverage.Status != CoveragePartial || volumeCoverage.ResourceCount != 2 {
+			t.Errorf("volume coverage = %#v, want partial with count 2", volumeCoverage)
+		}
+
+		if !strings.Contains(volumeCoverage.Message, "repeated pagination token") {
+			t.Errorf("volume coverage message = %q, want repeated-token explanation", volumeCoverage.Message)
+		}
+	})
+
+	t.Run("repeated snapshot token stops with partial coverage", func(t *testing.T) {
+		repeated := "repeat"
+
+		ebsMock := &mockAWSEBS{
+			volumePages: map[string]*ec2.DescribeVolumesOutput{"": {}},
+			snapshotPages: map[string]*ec2.DescribeSnapshotsOutput{
+				"": {
+					Snapshots: []ec2types.Snapshot{{SnapshotId: aws.String("snap-first-page")}},
+					NextToken: &repeated,
+				},
+				"repeat": {
+					Snapshots: []ec2types.Snapshot{{SnapshotId: aws.String("snap-second-page")}},
+					NextToken: &repeated,
+				},
+			},
+			volumeErrors:   map[string]error{},
+			snapshotErrors: map[string]error{},
+		}
+
+		collector := &AWSCollector{EBSClient: ebsMock}
+		inventory := Inventory{Provider: ProviderAWS}
+		collector.discoverEBS(context.Background(), &inventory, "eu-north-1")
+
+		if ebsMock.snapshotCalls != 2 {
+			t.Errorf("snapshot calls = %d, want 2", ebsMock.snapshotCalls)
+		}
+
+		snapshotCoverage, found := findAWSCoverage(inventory, "ec2_snapshots")
+		if !found || snapshotCoverage.Status != CoveragePartial || snapshotCoverage.ResourceCount != 2 {
+			t.Errorf("snapshot coverage = %#v, want partial with count 2", snapshotCoverage)
+		}
+
+		if !strings.Contains(snapshotCoverage.Message, "repeated pagination token") {
+			t.Errorf("snapshot coverage message = %q, want repeated-token explanation", snapshotCoverage.Message)
+		}
+	})
 }
 
 func TestAWSCollectorDiscoverEC2NetworkResourcesWithPagination(t *testing.T) {
@@ -741,8 +1234,8 @@ func TestAWSCollectorDiscoverRecordsSuccessfulIdentityCoverage(t *testing.T) {
 		t.Errorf("AccountID = %q, want %q", inventory.AccountID, accountID)
 	}
 
-	if len(inventory.Coverage) != 8 {
-		t.Fatalf("coverage entries = %d, want 8", len(inventory.Coverage))
+	if len(inventory.Coverage) != 10 {
+		t.Fatalf("coverage entries = %d, want 10", len(inventory.Coverage))
 	}
 	for _, category := range []string{
 		"organizations_metadata",
@@ -751,6 +1244,8 @@ func TestAWSCollectorDiscoverRecordsSuccessfulIdentityCoverage(t *testing.T) {
 		"ec2_route_tables",
 		"ec2_network_acls",
 		"ec2_subnets",
+		"ec2_volumes",
+		"ec2_snapshots",
 	} {
 		coverage, found := findAWSCoverage(inventory, category)
 		if !found {
