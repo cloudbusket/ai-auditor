@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/cloudbusket/ai-auditor/audit-engine/internal/checks"
+	"github.com/cloudbusket/ai-auditor/audit-engine/internal/cloud"
 )
 
 func TestHistoryStoreReadsLegacyRecordWithoutFingerprint(t *testing.T) {
@@ -142,5 +143,77 @@ func TestHistoryStoreSaveAddsFindingFingerprint(t *testing.T) {
 
 	if !loaded.CreatedAt.After(time.Time{}) {
 		t.Fatal("expected created_at to be populated")
+	}
+}
+
+func TestHistoryStoreCompactsIAMPolicyHistoryWithoutMutatingInput(t *testing.T) {
+	history, err := NewHistoryStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("create history store: %v", err)
+	}
+
+	report := checks.Report{
+		AWSIAMAssessment: &cloud.AWSIAMAssessment{
+			ManagedPolicies: []cloud.AWSIAMManagedPolicy{
+				{
+					PolicyName:       "ExamplePolicy",
+					DefaultVersionID: "v2",
+					Versions: []cloud.AWSIAMPolicyVersion{
+						{
+							VersionID: "v1",
+							Document: cloud.AWSIAMPolicyDocument{
+								RawDocument: "historical-document",
+								Document:    "historical-decoded",
+							},
+						},
+						{
+							VersionID:        "v2",
+							IsDefaultVersion: true,
+							Document: cloud.AWSIAMPolicyDocument{
+								RawDocument: "default-document",
+								Document:    "default-decoded",
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	record, err := history.Save(report)
+	if err != nil {
+		t.Fatalf("save history record: %v", err)
+	}
+
+	// Saving history must not mutate the caller's original assessment.
+	original := report.AWSIAMAssessment.ManagedPolicies[0].Versions
+	if original[0].Document.RawDocument != "historical-document" {
+		t.Fatal("Save modified the original historical policy document")
+	}
+
+	// The returned record must contain the compact representation.
+	saved := record.Report.AWSIAMAssessment.ManagedPolicies[0].Versions
+	if saved[0].Document.RawDocument != "" || saved[0].Document.Document != "" {
+		t.Fatal("saved history retained a non-default policy document")
+	}
+	if saved[0].VersionID != "v1" {
+		t.Fatal("saved history lost historical version metadata")
+	}
+	if saved[1].Document.RawDocument != "default-document" ||
+		saved[1].Document.Document != "default-decoded" {
+		t.Fatal("saved history lost the default policy document")
+	}
+
+	loaded, err := history.Get(record.ID)
+	if err != nil {
+		t.Fatalf("load saved history: %v", err)
+	}
+
+	loadedVersions := loaded.Report.AWSIAMAssessment.ManagedPolicies[0].Versions
+	if loadedVersions[0].Document.RawDocument != "" {
+		t.Fatal("loaded history contains a historical policy document")
+	}
+	if loadedVersions[1].Document.RawDocument != "default-document" {
+		t.Fatal("loaded history lost the default policy document")
 	}
 }

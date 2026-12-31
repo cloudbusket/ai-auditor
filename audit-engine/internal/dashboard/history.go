@@ -78,6 +78,7 @@ func (s *HistoryStore) Save(report checks.Report) (HistoryRecord, error) {
 	}
 
 	report.Normalize()
+	report = checks.CompactIAMPolicyHistory(report)
 
 	record := HistoryRecord{
 		ID:        hex.EncodeToString(randomID[:]),

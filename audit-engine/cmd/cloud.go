@@ -15,13 +15,14 @@ import (
 )
 
 var (
-	cloudProvider     string
-	cloudProject      string
-	cloudAWSRegion    string
-	cloudFormat       string
-	cloudFailOn       string
-	cloudOutputHTML   string
-	cloudQualityCheck bool
+	cloudProvider                string
+	cloudProject                 string
+	cloudAWSRegion               string
+	cloudFormat                  string
+	cloudFailOn                  string
+	cloudOutputHTML              string
+	cloudQualityCheck            bool
+	cloudIncludeIAMPolicyHistory bool
 )
 
 var cloudCmd = &cobra.Command{
@@ -90,6 +91,8 @@ Kubernetes, or application security checks.`,
 
 		switch strings.ToLower(cloudFormat) {
 		case "json":
+			outputReport := cloudJSONOutputReport(report, cloudIncludeIAMPolicyHistory)
+
 			enc := json.NewEncoder(cmd.OutOrStdout())
 			enc.SetIndent("", "  ")
 			if cloudQualityCheck {
@@ -97,13 +100,13 @@ Kubernetes, or application security checks.`,
 					Report  checks.Report              `json:"report"`
 					Quality []checks.QualityDiagnostic `json:"quality"`
 				}{
-					Report:  report,
+					Report:  outputReport,
 					Quality: qualityDiagnostics,
 				}
 				if err := enc.Encode(output); err != nil {
 					return err
 				}
-			} else if err := enc.Encode(report); err != nil {
+			} else if err := enc.Encode(outputReport); err != nil {
 				return err
 			}
 
@@ -185,5 +188,12 @@ func init() {
 	cloudCmd.Flags().StringVar(&cloudFailOn, "fail-on", "none", "Fail with exit code 2 at this severity threshold (none, critical, high, medium, low)")
 	cloudCmd.Flags().StringVar(&cloudOutputHTML, "output-html", "", "Write a standalone HTML audit report to this file")
 	cloudCmd.Flags().BoolVar(&cloudQualityCheck, "quality-check", false, "Include report-quality diagnostics")
+	cloudCmd.Flags().BoolVar(&cloudIncludeIAMPolicyHistory, "include-iam-policy-history", false, "Include all historical AWS managed-policy documents in JSON output")
 	rootCmd.AddCommand(cloudCmd)
+}
+func cloudJSONOutputReport(report checks.Report, includeIAMPolicyHistory bool) checks.Report {
+	if includeIAMPolicyHistory {
+		return report
+	}
+	return checks.CompactIAMPolicyHistory(report)
 }

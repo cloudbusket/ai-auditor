@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/organizations"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go"
 )
@@ -91,6 +92,21 @@ type AWSOrganizationsAPI interface {
 	) (*organizations.ListAccountsOutput, error)
 }
 
+// AWSS3DiscoveryAPI provides account-wide S3 bucket discovery.
+type AWSS3DiscoveryAPI interface {
+	ListBuckets(ctx context.Context, params *s3.ListBucketsInput, optFns ...func(*s3.Options)) (*s3.ListBucketsOutput, error)
+}
+
+// AWSS3BucketConfigAPI provides regional, bucket-specific configuration discovery.
+type AWSS3BucketConfigAPI interface {
+	GetPublicAccessBlock(ctx context.Context, params *s3.GetPublicAccessBlockInput, optFns ...func(*s3.Options)) (*s3.GetPublicAccessBlockOutput, error)
+	GetBucketPolicyStatus(ctx context.Context, params *s3.GetBucketPolicyStatusInput, optFns ...func(*s3.Options)) (*s3.GetBucketPolicyStatusOutput, error)
+	GetBucketEncryption(ctx context.Context, params *s3.GetBucketEncryptionInput, optFns ...func(*s3.Options)) (*s3.GetBucketEncryptionOutput, error)
+	GetBucketVersioning(ctx context.Context, params *s3.GetBucketVersioningInput, optFns ...func(*s3.Options)) (*s3.GetBucketVersioningOutput, error)
+	GetBucketLogging(ctx context.Context, params *s3.GetBucketLoggingInput, optFns ...func(*s3.Options)) (*s3.GetBucketLoggingOutput, error)
+	GetBucketOwnershipControls(ctx context.Context, params *s3.GetBucketOwnershipControlsInput, optFns ...func(*s3.Options)) (*s3.GetBucketOwnershipControlsOutput, error)
+}
+
 // AWSCollector discovers AWS account, Organizations, and EC2 resources.
 type AWSCollector struct {
 	STSClient           AWSSTSAPI
@@ -98,6 +114,8 @@ type AWSCollector struct {
 	EC2NetworkClient    AWSEC2NetworkAPI
 	EBSClient           AWSEBSAPI
 	OrganizationsClient AWSOrganizationsAPI
+	S3Client            AWSS3DiscoveryAPI
+	S3ClientFactory     func(region string) AWSS3BucketConfigAPI
 	Region              string
 }
 
@@ -125,12 +143,25 @@ func NewAWSCollector(
 
 	ec2Client := ec2.NewFromConfig(cfg)
 
+	s3BaseConfig := cfg
+	s3ClientFactory := func(bucketRegion string) AWSS3BucketConfigAPI {
+		bucketRegion = strings.TrimSpace(bucketRegion)
+		if bucketRegion == "" {
+			return nil
+		}
+		regionalConfig := s3BaseConfig
+		regionalConfig.Region = bucketRegion
+		return s3.NewFromConfig(regionalConfig)
+	}
+
 	return &AWSCollector{
 		STSClient:           sts.NewFromConfig(cfg),
 		EC2Client:           ec2Client,
 		EC2NetworkClient:    ec2Client,
 		EBSClient:           ec2Client,
 		OrganizationsClient: organizations.NewFromConfig(cfg),
+		S3Client:            s3.NewFromConfig(cfg),
+		S3ClientFactory:     s3ClientFactory,
 		Region:              cfg.Region,
 	}, nil
 }
@@ -274,6 +305,8 @@ func (c *AWSCollector) Discover(
 	// successful EC2 instance discovery when a network API is unavailable.
 	c.discoverEC2Network(ctx, &inv, region)
 	c.discoverEBS(ctx, &inv, region)
+	c.discoverS3(ctx, &inv)
+	c.discoverS3BucketConfiguration(ctx, &inv)
 
 	// Organizations is optional for single-account discovery.
 	c.discoverOrganizations(ctx, &inv)
@@ -837,6 +870,452 @@ func awsOptionalBool(value *bool) any {
 		return nil
 	}
 	return *value
+}
+
+// discoverS3 enumerates account-wide S3 buckets independently of regional EC2 discovery.
+func (c *AWSCollector) discoverS3(ctx context.Context, inv *Inventory) {
+	const category = "s3_buckets"
+	started := time.Now().UTC()
+
+	if c.S3Client == nil {
+		completed := time.Now().UTC()
+		inv.Coverage = append(inv.Coverage, Coverage{
+			Provider: ProviderAWS, Category: category,
+			Status:    CoverageNotConfigured,
+			Message:   "S3 discovery client is not configured",
+			StartedAt: started, CompletedAt: completed,
+			DurationMs: completed.Sub(started).Milliseconds(),
+		})
+		return
+	}
+
+	var nextToken *string
+	seenTokens := make(map[string]struct{})
+	var count int64
+	var collectionErr error
+	repeatedToken := false
+
+	for {
+		output, err := c.S3Client.ListBuckets(ctx, &s3.ListBucketsInput{
+			MaxBuckets:        aws.Int32(1000),
+			ContinuationToken: nextToken,
+		})
+		if err != nil {
+			collectionErr = err
+			break
+		}
+		if output == nil {
+			collectionErr = fmt.Errorf("ListBuckets returned an empty response")
+			break
+		}
+
+		for _, bucket := range output.Buckets {
+			name := strings.TrimSpace(aws.ToString(bucket.Name))
+			if name == "" {
+				continue
+			}
+
+			bucketRegion := strings.TrimSpace(aws.ToString(bucket.BucketRegion))
+			creationDate := ""
+			if bucket.CreationDate != nil {
+				creationDate = bucket.CreationDate.UTC().Format(time.RFC3339)
+			}
+
+			inv.Resources = append(inv.Resources, Resource{
+				ID: name, Name: name, Type: "aws.s3.bucket",
+				Provider: ProviderAWS, Region: bucketRegion,
+				Properties: map[string]any{
+					"bucket_name":   name,
+					"bucket_arn":    aws.ToString(bucket.BucketArn),
+					"bucket_region": bucketRegion,
+					"creation_date": creationDate,
+				},
+			})
+			count++
+		}
+
+		nextToken = output.ContinuationToken
+		if nextToken == nil || strings.TrimSpace(*nextToken) == "" {
+			break
+		}
+
+		token := strings.TrimSpace(*nextToken)
+		if _, exists := seenTokens[token]; exists {
+			repeatedToken = true
+			break
+		}
+		seenTokens[token] = struct{}{}
+	}
+
+	awsNetworkCoverage(inv, category, started, count, collectionErr, repeatedToken)
+}
+
+// awsS3ConfigurationCoverage records how many buckets were successfully
+// inspected, independently of whether an optional configuration exists.
+func awsS3ConfigurationCoverage(
+	inv *Inventory,
+	category string,
+	started time.Time,
+	assessed int64,
+	failures []error,
+) {
+	completed := time.Now().UTC()
+	status := CoverageCompleted
+	message := ""
+
+	switch {
+	case len(failures) > 0 && assessed > 0:
+		status = CoveragePartial
+		message = fmt.Sprintf(
+			"%d bucket configuration inspection(s) failed; first error: %v",
+			len(failures), failures[0],
+		)
+	case len(failures) > 0:
+		status = classifyAWSError(failures[0])
+		message = failures[0].Error()
+		if errors.Is(failures[0], context.Canceled) ||
+			errors.Is(failures[0], context.DeadlineExceeded) {
+			status = CoveragePartial
+		}
+	case assessed == 0:
+		status = CoverageNoData
+	}
+
+	inv.Coverage = append(inv.Coverage, Coverage{
+		Provider: ProviderAWS, Category: category, Status: status,
+		ResourceCount: assessed, Message: message,
+		StartedAt: started, CompletedAt: completed,
+		DurationMs: completed.Sub(started).Milliseconds(),
+	})
+}
+
+// awsS3ConfigurationAbsent identifies API responses meaning that an optional
+// bucket configuration does not exist. These are successful inspections,
+// not permission or collection failures.
+func awsS3ConfigurationAbsent(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	var apiError smithy.APIError
+	if !errors.As(err, &apiError) {
+		return false
+	}
+
+	switch apiError.ErrorCode() {
+	case "NoSuchPublicAccessBlockConfiguration",
+		"NoSuchBucketPolicy",
+		"ServerSideEncryptionConfigurationNotFoundError",
+		"OwnershipControlsNotFoundError":
+		return true
+	default:
+		return false
+	}
+}
+
+// discoverS3BucketConfiguration independently inspects six security-relevant
+// configuration areas for every discovered general-purpose S3 bucket.
+func (c *AWSCollector) discoverS3BucketConfiguration(ctx context.Context, inv *Inventory) {
+	defer awsPropagateS3BucketDiscoveryCoverage(inv)
+	categories := []string{
+		"s3_public_access_block",
+		"s3_bucket_policy_status",
+		"s3_encryption",
+		"s3_versioning",
+		"s3_logging",
+		"s3_ownership_controls",
+	}
+
+	if c.S3ClientFactory == nil {
+		now := time.Now().UTC()
+		for _, category := range categories {
+			inv.Coverage = append(inv.Coverage, Coverage{
+				Provider: ProviderAWS, Category: category,
+				Status:    CoverageNotConfigured,
+				Message:   "S3 regional configuration client factory is not configured",
+				StartedAt: now, CompletedAt: now,
+			})
+		}
+		return
+	}
+
+	buckets := make([]int, 0)
+	for i := range inv.Resources {
+		if inv.Resources[i].Type == "aws.s3.bucket" {
+			buckets = append(buckets, i)
+		}
+	}
+
+	if len(buckets) == 0 {
+		now := time.Now().UTC()
+		for _, category := range categories {
+			inv.Coverage = append(inv.Coverage, Coverage{
+				Provider: ProviderAWS, Category: category,
+				Status:    CoverageNoData,
+				Message:   "No S3 buckets were available for configuration inspection",
+				StartedAt: now, CompletedAt: now,
+			})
+		}
+		return
+	}
+
+	type inspection struct {
+		category string
+		started  time.Time
+		assessed int64
+		failures []error
+	}
+
+	inspections := make([]inspection, len(categories))
+	for i, category := range categories {
+		inspections[i] = inspection{
+			category: category,
+			started:  time.Now().UTC(),
+		}
+	}
+
+	expectedOwner := strings.TrimSpace(inv.AccountID)
+
+	for _, index := range buckets {
+		bucket := &inv.Resources[index]
+		name := strings.TrimSpace(bucket.Name)
+		region := strings.TrimSpace(bucket.Region)
+
+		if name == "" {
+			err := fmt.Errorf("S3 bucket resource has no bucket name")
+			for i := range inspections {
+				inspections[i].failures = append(inspections[i].failures, err)
+			}
+			continue
+		}
+
+		if region == "" {
+			err := fmt.Errorf("bucket %q has no discovered region; configuration inspection skipped", name)
+			for i := range inspections {
+				inspections[i].failures = append(inspections[i].failures, err)
+			}
+			continue
+		}
+
+		client := c.S3ClientFactory(region)
+		if client == nil {
+			err := fmt.Errorf("S3 configuration client is unavailable for bucket %q in region %q", name, region)
+			for i := range inspections {
+				inspections[i].failures = append(inspections[i].failures, err)
+			}
+			continue
+		}
+
+		if bucket.Properties == nil {
+			bucket.Properties = make(map[string]any)
+		}
+
+		var owner *string
+		if expectedOwner != "" {
+			owner = aws.String(expectedOwner)
+		}
+
+		// 1. Bucket-level Block Public Access configuration.
+		output, err := client.GetPublicAccessBlock(ctx, &s3.GetPublicAccessBlockInput{
+			Bucket: aws.String(name), ExpectedBucketOwner: owner,
+		})
+		if err != nil && !awsS3ConfigurationAbsent(err) {
+			inspections[0].failures = append(inspections[0].failures, err)
+		} else if err == nil && output == nil {
+			inspections[0].failures = append(inspections[0].failures,
+				fmt.Errorf("GetPublicAccessBlock returned an empty response for bucket %q", name))
+		} else {
+			configured := err == nil && output != nil && output.PublicAccessBlockConfiguration != nil
+			value := map[string]any{"configured": configured}
+			if configured {
+				config := output.PublicAccessBlockConfiguration
+				value["block_public_acls"] = awsOptionalBool(config.BlockPublicAcls)
+				value["ignore_public_acls"] = awsOptionalBool(config.IgnorePublicAcls)
+				value["block_public_policy"] = awsOptionalBool(config.BlockPublicPolicy)
+				value["restrict_public_buckets"] = awsOptionalBool(config.RestrictPublicBuckets)
+			}
+			bucket.Properties["public_access_block"] = value
+			inspections[0].assessed++
+		}
+
+		// 2. Bucket policy public-status signal. This is not a complete
+		// effective-access determination; ACLs and account-level controls
+		// are separate considerations.
+		outputPolicy, errPolicy := client.GetBucketPolicyStatus(ctx, &s3.GetBucketPolicyStatusInput{
+			Bucket: aws.String(name), ExpectedBucketOwner: owner,
+		})
+		if errPolicy != nil && !awsS3ConfigurationAbsent(errPolicy) {
+			inspections[1].failures = append(inspections[1].failures, errPolicy)
+		} else if errPolicy == nil && outputPolicy == nil {
+			inspections[1].failures = append(inspections[1].failures,
+				fmt.Errorf("GetBucketPolicyStatus returned an empty response for bucket %q", name))
+		} else {
+			configured := errPolicy == nil && outputPolicy != nil && outputPolicy.PolicyStatus != nil
+			value := map[string]any{"configured": configured}
+			if configured {
+				value["is_public"] = awsOptionalBool(outputPolicy.PolicyStatus.IsPublic)
+			}
+			bucket.Properties["policy_status"] = value
+			inspections[1].assessed++
+		}
+
+		// 3. Server-side encryption rules.
+		outputEncryption, errEncryption := client.GetBucketEncryption(ctx, &s3.GetBucketEncryptionInput{
+			Bucket: aws.String(name), ExpectedBucketOwner: owner,
+		})
+		if errEncryption != nil && !awsS3ConfigurationAbsent(errEncryption) {
+			inspections[2].failures = append(inspections[2].failures, errEncryption)
+		} else if errEncryption == nil && outputEncryption == nil {
+			inspections[2].failures = append(inspections[2].failures,
+				fmt.Errorf("GetBucketEncryption returned an empty response for bucket %q", name))
+		} else {
+			configured := errEncryption == nil && outputEncryption != nil &&
+				outputEncryption.ServerSideEncryptionConfiguration != nil
+			value := map[string]any{
+				"configured": configured,
+				"rules":      []map[string]any{},
+			}
+			if configured {
+				rules := make([]map[string]any, 0, len(outputEncryption.ServerSideEncryptionConfiguration.Rules))
+				for _, rule := range outputEncryption.ServerSideEncryptionConfiguration.Rules {
+					item := map[string]any{
+						"bucket_key_enabled": awsOptionalBool(rule.BucketKeyEnabled),
+					}
+					if rule.ApplyServerSideEncryptionByDefault != nil {
+						item["algorithm"] = string(rule.ApplyServerSideEncryptionByDefault.SSEAlgorithm)
+						item["kms_master_key_id"] = aws.ToString(rule.ApplyServerSideEncryptionByDefault.KMSMasterKeyID)
+					}
+					rules = append(rules, item)
+				}
+				value["rules"] = rules
+			}
+			bucket.Properties["encryption"] = value
+			inspections[2].assessed++
+		}
+
+		// 4. Versioning. An empty status means versioning has never
+		// been enabled; it is still a successfully inspected bucket.
+		outputVersioning, errVersioning := client.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{
+			Bucket: aws.String(name), ExpectedBucketOwner: owner,
+		})
+		if errVersioning != nil {
+			inspections[3].failures = append(inspections[3].failures, errVersioning)
+		} else if outputVersioning == nil {
+			inspections[3].failures = append(inspections[3].failures, fmt.Errorf("GetBucketVersioning returned an empty response for bucket %q", name))
+		} else {
+			status := string(outputVersioning.Status)
+			bucket.Properties["versioning"] = map[string]any{
+				"configured": status != "",
+				"status":     status,
+				"mfa_delete": string(outputVersioning.MFADelete),
+			}
+			inspections[3].assessed++
+		}
+
+		// 5. Server access logging. A nil LoggingEnabled means logging
+		// is not configured, not that inspection failed.
+		outputLogging, errLogging := client.GetBucketLogging(ctx, &s3.GetBucketLoggingInput{
+			Bucket: aws.String(name), ExpectedBucketOwner: owner,
+		})
+		if errLogging != nil {
+			inspections[4].failures = append(inspections[4].failures, errLogging)
+		} else if outputLogging == nil {
+			inspections[4].failures = append(inspections[4].failures, fmt.Errorf("GetBucketLogging returned an empty response for bucket %q", name))
+		} else {
+			enabled := outputLogging.LoggingEnabled != nil
+			value := map[string]any{"enabled": enabled}
+			if enabled {
+				value["target_bucket"] = aws.ToString(outputLogging.LoggingEnabled.TargetBucket)
+				value["target_prefix"] = aws.ToString(outputLogging.LoggingEnabled.TargetPrefix)
+			}
+			bucket.Properties["logging"] = value
+			inspections[4].assessed++
+		}
+
+		// 6. Object Ownership controls.
+		outputOwnership, errOwnership := client.GetBucketOwnershipControls(ctx, &s3.GetBucketOwnershipControlsInput{
+			Bucket: aws.String(name), ExpectedBucketOwner: owner,
+		})
+		if errOwnership != nil && !awsS3ConfigurationAbsent(errOwnership) {
+			inspections[5].failures = append(inspections[5].failures, errOwnership)
+		} else if errOwnership == nil && outputOwnership == nil {
+			inspections[5].failures = append(inspections[5].failures,
+				fmt.Errorf("GetBucketOwnershipControls returned an empty response for bucket %q", name))
+		} else {
+			configured := errOwnership == nil && outputOwnership != nil && outputOwnership.OwnershipControls != nil
+			value := map[string]any{
+				"configured": configured,
+				"rules":      []string{},
+			}
+			if configured {
+				rules := make([]string, 0, len(outputOwnership.OwnershipControls.Rules))
+				for _, rule := range outputOwnership.OwnershipControls.Rules {
+					rules = append(rules, string(rule.ObjectOwnership))
+				}
+				value["rules"] = rules
+			}
+			bucket.Properties["ownership_controls"] = value
+			inspections[5].assessed++
+		}
+	}
+
+	for _, item := range inspections {
+		awsS3ConfigurationCoverage(inv, item.category, item.started, item.assessed, item.failures)
+	}
+}
+
+// awsPropagateS3BucketDiscoveryCoverage prevents configuration checks from
+// appearing complete when bucket enumeration itself was incomplete.
+func awsPropagateS3BucketDiscoveryCoverage(inv *Inventory) {
+	if inv == nil {
+		return
+	}
+
+	var discovery *Coverage
+	for i := range inv.Coverage {
+		if inv.Coverage[i].Category == "s3_buckets" {
+			discovery = &inv.Coverage[i]
+			break
+		}
+	}
+	if discovery == nil ||
+		discovery.Status == CoverageCompleted ||
+		discovery.Status == CoverageNoData {
+		return
+	}
+
+	categories := map[string]bool{
+		"s3_public_access_block":  true,
+		"s3_bucket_policy_status": true,
+		"s3_encryption":           true,
+		"s3_versioning":           true,
+		"s3_logging":              true,
+		"s3_ownership_controls":   true,
+	}
+
+	note := ""
+	if discovery.Message != "" {
+		note = "S3 bucket enumeration was incomplete: " + discovery.Message
+	}
+
+	for i := range inv.Coverage {
+		coverage := &inv.Coverage[i]
+		if !categories[coverage.Category] {
+			continue
+		}
+
+		if coverage.Status == CoverageCompleted ||
+			coverage.Status == CoverageNoData {
+			coverage.Status = discovery.Status
+		}
+
+		if note != "" && !strings.Contains(coverage.Message, note) {
+			if coverage.Message != "" {
+				coverage.Message += "; "
+			}
+			coverage.Message += note
+		}
+	}
 }
 
 func awsVolumeResource(volume types.Volume, region string) Resource {

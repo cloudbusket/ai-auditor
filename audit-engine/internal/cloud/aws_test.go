@@ -13,6 +13,8 @@ import (
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/organizations"
 	orgtypes "github.com/aws/aws-sdk-go-v2/service/organizations/types"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go"
 )
@@ -204,6 +206,833 @@ func (m *mockAWSOrganizations) ListAccounts(
 		return nil, err
 	}
 	return m.pages[token], nil
+}
+
+type mockAWSS3Discovery struct {
+	pages      map[string]*s3.ListBucketsOutput
+	listErrors map[string]error
+	calls      int
+	tokens     []string
+	maxBuckets []int32
+}
+
+func (m *mockAWSS3Discovery) ListBuckets(
+	_ context.Context,
+	input *s3.ListBucketsInput,
+	_ ...func(*s3.Options),
+) (*s3.ListBucketsOutput, error) {
+	m.calls++
+	token := awsNetworkTestToken(input.ContinuationToken)
+	m.tokens = append(m.tokens, token)
+	if input.MaxBuckets != nil {
+		m.maxBuckets = append(m.maxBuckets, *input.MaxBuckets)
+	}
+	if err := m.listErrors[token]; err != nil {
+		return nil, err
+	}
+	return m.pages[token], nil
+}
+
+type mockAWSS3BucketConfig struct {
+	publicAccessBlockOutput *s3.GetPublicAccessBlockOutput
+	policyStatusOutput      *s3.GetBucketPolicyStatusOutput
+	encryptionOutput        *s3.GetBucketEncryptionOutput
+	versioningOutput        *s3.GetBucketVersioningOutput
+	loggingOutput           *s3.GetBucketLoggingOutput
+	ownershipOutput         *s3.GetBucketOwnershipControlsOutput
+
+	publicAccessBlockErr error
+	policyStatusErr      error
+	encryptionErr        error
+	versioningErr        error
+	loggingErr           error
+	ownershipErr         error
+
+	publicAccessBlockCalls int
+	policyStatusCalls      int
+	encryptionCalls        int
+	versioningCalls        int
+	loggingCalls           int
+	ownershipCalls         int
+
+	bucketNames []string
+	owners      []string
+}
+
+func (m *mockAWSS3BucketConfig) record(bucket, owner *string) {
+	m.bucketNames = append(m.bucketNames, aws.ToString(bucket))
+	m.owners = append(m.owners, aws.ToString(owner))
+}
+
+func (m *mockAWSS3BucketConfig) GetPublicAccessBlock(
+	_ context.Context, input *s3.GetPublicAccessBlockInput, _ ...func(*s3.Options),
+) (*s3.GetPublicAccessBlockOutput, error) {
+	m.publicAccessBlockCalls++
+	m.record(input.Bucket, input.ExpectedBucketOwner)
+	return m.publicAccessBlockOutput, m.publicAccessBlockErr
+}
+
+func (m *mockAWSS3BucketConfig) GetBucketPolicyStatus(
+	_ context.Context, input *s3.GetBucketPolicyStatusInput, _ ...func(*s3.Options),
+) (*s3.GetBucketPolicyStatusOutput, error) {
+	m.policyStatusCalls++
+	m.record(input.Bucket, input.ExpectedBucketOwner)
+	return m.policyStatusOutput, m.policyStatusErr
+}
+
+func (m *mockAWSS3BucketConfig) GetBucketEncryption(
+	_ context.Context, input *s3.GetBucketEncryptionInput, _ ...func(*s3.Options),
+) (*s3.GetBucketEncryptionOutput, error) {
+	m.encryptionCalls++
+	m.record(input.Bucket, input.ExpectedBucketOwner)
+	return m.encryptionOutput, m.encryptionErr
+}
+
+func (m *mockAWSS3BucketConfig) GetBucketVersioning(
+	_ context.Context, input *s3.GetBucketVersioningInput, _ ...func(*s3.Options),
+) (*s3.GetBucketVersioningOutput, error) {
+	m.versioningCalls++
+	m.record(input.Bucket, input.ExpectedBucketOwner)
+	return m.versioningOutput, m.versioningErr
+}
+
+func (m *mockAWSS3BucketConfig) GetBucketLogging(
+	_ context.Context, input *s3.GetBucketLoggingInput, _ ...func(*s3.Options),
+) (*s3.GetBucketLoggingOutput, error) {
+	m.loggingCalls++
+	m.record(input.Bucket, input.ExpectedBucketOwner)
+	return m.loggingOutput, m.loggingErr
+}
+
+func (m *mockAWSS3BucketConfig) GetBucketOwnershipControls(
+	_ context.Context, input *s3.GetBucketOwnershipControlsInput, _ ...func(*s3.Options),
+) (*s3.GetBucketOwnershipControlsOutput, error) {
+	m.ownershipCalls++
+	m.record(input.Bucket, input.ExpectedBucketOwner)
+	return m.ownershipOutput, m.ownershipErr
+}
+
+func TestAWSCollectorDiscoverS3BucketConfiguration(t *testing.T) {
+	const (
+		accountID    = "990871736731"
+		bucketName   = "audit-evidence"
+		bucketRegion = "ap-south-1"
+	)
+
+	configMock := &mockAWSS3BucketConfig{
+		publicAccessBlockOutput: &s3.GetPublicAccessBlockOutput{
+			PublicAccessBlockConfiguration: &s3types.PublicAccessBlockConfiguration{
+				BlockPublicAcls:       aws.Bool(true),
+				IgnorePublicAcls:      aws.Bool(true),
+				BlockPublicPolicy:     aws.Bool(true),
+				RestrictPublicBuckets: aws.Bool(true),
+			},
+		},
+		policyStatusOutput: &s3.GetBucketPolicyStatusOutput{
+			PolicyStatus: &s3types.PolicyStatus{IsPublic: aws.Bool(false)},
+		},
+		encryptionOutput: &s3.GetBucketEncryptionOutput{
+			ServerSideEncryptionConfiguration: &s3types.ServerSideEncryptionConfiguration{
+				Rules: []s3types.ServerSideEncryptionRule{
+					{
+						ApplyServerSideEncryptionByDefault: &s3types.ServerSideEncryptionByDefault{
+							SSEAlgorithm:   s3types.ServerSideEncryption("aws:kms"),
+							KMSMasterKeyID: aws.String("arn:aws:kms:ap-south-1:990871736731:key/example"),
+						},
+						BucketKeyEnabled: aws.Bool(true),
+					},
+				},
+			},
+		},
+		versioningOutput: &s3.GetBucketVersioningOutput{
+			Status: s3types.BucketVersioningStatusEnabled,
+		},
+		loggingOutput: &s3.GetBucketLoggingOutput{
+			LoggingEnabled: &s3types.LoggingEnabled{
+				TargetBucket: aws.String("audit-log-archive"),
+				TargetPrefix: aws.String("s3-access/"),
+			},
+		},
+		ownershipOutput: &s3.GetBucketOwnershipControlsOutput{
+			OwnershipControls: &s3types.OwnershipControls{
+				Rules: []s3types.OwnershipControlsRule{
+					{ObjectOwnership: s3types.ObjectOwnership("BucketOwnerEnforced")},
+				},
+			},
+		},
+	}
+
+	var requestedRegions []string
+	collector := &AWSCollector{
+		Region: "eu-north-1",
+		S3ClientFactory: func(region string) AWSS3BucketConfigAPI {
+			requestedRegions = append(requestedRegions, region)
+			return configMock
+		},
+	}
+
+	inventory := Inventory{
+		AccountID: accountID,
+		Resources: []Resource{
+			{
+				ID:       bucketName,
+				Name:     bucketName,
+				Type:     "aws.s3.bucket",
+				Provider: ProviderAWS,
+				Region:   bucketRegion,
+			},
+		},
+	}
+
+	collector.discoverS3BucketConfiguration(context.Background(), &inventory)
+
+	if len(requestedRegions) != 1 || requestedRegions[0] != bucketRegion {
+		t.Errorf("regional factory calls = %v, want [%s]", requestedRegions, bucketRegion)
+	}
+
+	calls := []struct {
+		name string
+		got  int
+	}{
+		{"GetPublicAccessBlock", configMock.publicAccessBlockCalls},
+		{"GetBucketPolicyStatus", configMock.policyStatusCalls},
+		{"GetBucketEncryption", configMock.encryptionCalls},
+		{"GetBucketVersioning", configMock.versioningCalls},
+		{"GetBucketLogging", configMock.loggingCalls},
+		{"GetBucketOwnershipControls", configMock.ownershipCalls},
+	}
+	for _, call := range calls {
+		if call.got != 1 {
+			t.Errorf("%s calls = %d, want 1", call.name, call.got)
+		}
+	}
+
+	if len(configMock.bucketNames) != 6 || len(configMock.owners) != 6 {
+		t.Fatalf("recorded request buckets/owners = %d/%d, want 6/6",
+			len(configMock.bucketNames), len(configMock.owners))
+	}
+	for i := range configMock.bucketNames {
+		if configMock.bucketNames[i] != bucketName {
+			t.Errorf("request %d bucket = %q, want %q", i, configMock.bucketNames[i], bucketName)
+		}
+		if configMock.owners[i] != accountID {
+			t.Errorf("request %d expected owner = %q, want %q", i, configMock.owners[i], accountID)
+		}
+	}
+
+	properties := inventory.Resources[0].Properties
+	for _, key := range []string{
+		"public_access_block",
+		"policy_status",
+		"encryption",
+		"versioning",
+		"logging",
+		"ownership_controls",
+	} {
+		if _, found := properties[key]; !found {
+			t.Errorf("bucket property %q was not populated", key)
+		}
+	}
+
+	for _, category := range []string{
+		"s3_public_access_block",
+		"s3_bucket_policy_status",
+		"s3_encryption",
+		"s3_versioning",
+		"s3_logging",
+		"s3_ownership_controls",
+	} {
+		coverage, found := findAWSCoverage(inventory, category)
+		if !found {
+			t.Errorf("%s coverage not found", category)
+			continue
+		}
+		if coverage.Status != CoverageCompleted {
+			t.Errorf("%s status = %q, want %q (message: %s)",
+				category, coverage.Status, CoverageCompleted, coverage.Message)
+		}
+		if coverage.ResourceCount != 1 {
+			t.Errorf("%s resource count = %d, want 1", category, coverage.ResourceCount)
+		}
+	}
+}
+
+func TestAWSCollectorDiscoverS3BucketConfigurationAbsent(t *testing.T) {
+	const (
+		bucketName   = "audit-evidence"
+		bucketRegion = "ap-south-1"
+	)
+
+	configMock := &mockAWSS3BucketConfig{
+		publicAccessBlockErr: &smithy.GenericAPIError{
+			Code: "NoSuchPublicAccessBlockConfiguration",
+		},
+		policyStatusErr: &smithy.GenericAPIError{
+			Code: "NoSuchBucketPolicy",
+		},
+		encryptionErr: &smithy.GenericAPIError{
+			Code: "ServerSideEncryptionConfigurationNotFoundError",
+		},
+		versioningOutput: &s3.GetBucketVersioningOutput{},
+		loggingOutput:    &s3.GetBucketLoggingOutput{},
+		ownershipErr: &smithy.GenericAPIError{
+			Code: "OwnershipControlsNotFoundError",
+		},
+	}
+
+	collector := &AWSCollector{
+		S3ClientFactory: func(region string) AWSS3BucketConfigAPI {
+			if region != bucketRegion {
+				t.Errorf("regional client requested for %q, want %q", region, bucketRegion)
+			}
+			return configMock
+		},
+	}
+
+	inventory := Inventory{
+		Resources: []Resource{
+			{
+				ID:       bucketName,
+				Name:     bucketName,
+				Type:     "aws.s3.bucket",
+				Provider: ProviderAWS,
+				Region:   bucketRegion,
+			},
+		},
+	}
+
+	collector.discoverS3BucketConfiguration(context.Background(), &inventory)
+
+	properties := inventory.Resources[0].Properties
+
+	for _, key := range []string{
+		"public_access_block",
+		"policy_status",
+		"encryption",
+		"ownership_controls",
+	} {
+		value, found := properties[key]
+		if !found {
+			t.Errorf("bucket property %q was not populated", key)
+			continue
+		}
+
+		config, ok := value.(map[string]any)
+		if !ok {
+			t.Errorf("bucket property %q has type %T, want map[string]any", key, value)
+			continue
+		}
+		if configured, ok := config["configured"].(bool); !ok || configured {
+			t.Errorf("bucket property %q configured = %v, want false", key, config["configured"])
+		}
+	}
+
+	encryption, ok := properties["encryption"].(map[string]any)
+	if ok {
+		rules, ok := encryption["rules"].([]map[string]any)
+		if !ok || len(rules) != 0 {
+			t.Errorf("encryption rules = %v, want empty []map[string]any", encryption["rules"])
+		}
+	}
+
+	ownership, ok := properties["ownership_controls"].(map[string]any)
+	if ok {
+		rules, ok := ownership["rules"].([]string)
+		if !ok || len(rules) != 0 {
+			t.Errorf("ownership rules = %v, want empty []string", ownership["rules"])
+		}
+	}
+
+	versioning, ok := properties["versioning"].(map[string]any)
+	if !ok {
+		t.Errorf("versioning property has type %T, want map[string]any", properties["versioning"])
+	} else if configured, ok := versioning["configured"].(bool); !ok || configured {
+		t.Errorf("versioning configured = %v, want false", versioning["configured"])
+	}
+
+	logging, ok := properties["logging"].(map[string]any)
+	if !ok {
+		t.Errorf("logging property has type %T, want map[string]any", properties["logging"])
+	} else if enabled, ok := logging["enabled"].(bool); !ok || enabled {
+		t.Errorf("logging enabled = %v, want false", logging["enabled"])
+	}
+
+	for _, category := range []string{
+		"s3_public_access_block",
+		"s3_bucket_policy_status",
+		"s3_encryption",
+		"s3_versioning",
+		"s3_logging",
+		"s3_ownership_controls",
+	} {
+		coverage, found := findAWSCoverage(inventory, category)
+		if !found {
+			t.Errorf("%s coverage not found", category)
+			continue
+		}
+		if coverage.Status != CoverageCompleted {
+			t.Errorf("%s status = %q, want %q (message: %s)",
+				category, coverage.Status, CoverageCompleted, coverage.Message)
+		}
+		if coverage.ResourceCount != 1 {
+			t.Errorf("%s resource count = %d, want 1", category, coverage.ResourceCount)
+		}
+	}
+}
+
+func TestAWSCollectorDiscoverS3BucketConfigurationNilResponses(t *testing.T) {
+	const (
+		bucketName   = "audit-evidence"
+		bucketRegion = "ap-south-1"
+	)
+
+	configMock := &mockAWSS3BucketConfig{
+		versioningOutput: &s3.GetBucketVersioningOutput{},
+		loggingOutput:    &s3.GetBucketLoggingOutput{},
+	}
+
+	collector := &AWSCollector{
+		S3ClientFactory: func(region string) AWSS3BucketConfigAPI {
+			if region != bucketRegion {
+				t.Errorf("regional client requested for %q, want %q", region, bucketRegion)
+			}
+			return configMock
+		},
+	}
+
+	inventory := Inventory{
+		Resources: []Resource{
+			{
+				ID:       bucketName,
+				Name:     bucketName,
+				Type:     "aws.s3.bucket",
+				Provider: ProviderAWS,
+				Region:   bucketRegion,
+			},
+		},
+	}
+
+	collector.discoverS3BucketConfiguration(context.Background(), &inventory)
+
+	errorCategories := []string{
+		"s3_public_access_block",
+		"s3_bucket_policy_status",
+		"s3_encryption",
+		"s3_ownership_controls",
+	}
+	for _, category := range errorCategories {
+		coverage, found := findAWSCoverage(inventory, category)
+		if !found {
+			t.Errorf("%s coverage not found", category)
+			continue
+		}
+		if coverage.Status != CoverageError {
+			t.Errorf("%s status = %q, want %q (message: %s)",
+				category, coverage.Status, CoverageError, coverage.Message)
+		}
+		if coverage.ResourceCount != 0 {
+			t.Errorf("%s resource count = %d, want 0", category, coverage.ResourceCount)
+		}
+	}
+
+	for _, category := range []string{"s3_versioning", "s3_logging"} {
+		coverage, found := findAWSCoverage(inventory, category)
+		if !found {
+			t.Errorf("%s coverage not found", category)
+			continue
+		}
+		if coverage.Status != CoverageCompleted {
+			t.Errorf("%s status = %q, want %q (message: %s)",
+				category, coverage.Status, CoverageCompleted, coverage.Message)
+		}
+		if coverage.ResourceCount != 1 {
+			t.Errorf("%s resource count = %d, want 1", category, coverage.ResourceCount)
+		}
+	}
+}
+
+func TestAWSCollectorDiscoverS3BucketConfigurationFailureIsolation(t *testing.T) {
+	const (
+		bucketName   = "audit-evidence"
+		bucketRegion = "ap-south-1"
+	)
+
+	configMock := &mockAWSS3BucketConfig{
+		publicAccessBlockOutput: &s3.GetPublicAccessBlockOutput{
+			PublicAccessBlockConfiguration: &s3types.PublicAccessBlockConfiguration{
+				BlockPublicAcls:       aws.Bool(true),
+				IgnorePublicAcls:      aws.Bool(true),
+				BlockPublicPolicy:     aws.Bool(true),
+				RestrictPublicBuckets: aws.Bool(true),
+			},
+		},
+		policyStatusOutput: &s3.GetBucketPolicyStatusOutput{
+			PolicyStatus: &s3types.PolicyStatus{IsPublic: aws.Bool(false)},
+		},
+		encryptionErr: &smithy.GenericAPIError{
+			Code: "AccessDenied", Message: "encryption configuration access denied",
+		},
+		versioningOutput: &s3.GetBucketVersioningOutput{
+			Status: s3types.BucketVersioningStatusEnabled,
+		},
+		loggingOutput: &s3.GetBucketLoggingOutput{
+			LoggingEnabled: &s3types.LoggingEnabled{
+				TargetBucket: aws.String("audit-log-archive"),
+			},
+		},
+		ownershipOutput: &s3.GetBucketOwnershipControlsOutput{
+			OwnershipControls: &s3types.OwnershipControls{
+				Rules: []s3types.OwnershipControlsRule{
+					{ObjectOwnership: s3types.ObjectOwnership("BucketOwnerEnforced")},
+				},
+			},
+		},
+	}
+
+	collector := &AWSCollector{
+		S3ClientFactory: func(region string) AWSS3BucketConfigAPI {
+			if region != bucketRegion {
+				t.Errorf("regional client requested for %q, want %q", region, bucketRegion)
+			}
+			return configMock
+		},
+	}
+
+	inventory := Inventory{
+		Resources: []Resource{
+			{
+				ID:       bucketName,
+				Name:     bucketName,
+				Type:     "aws.s3.bucket",
+				Provider: ProviderAWS,
+				Region:   bucketRegion,
+			},
+		},
+	}
+
+	collector.discoverS3BucketConfiguration(context.Background(), &inventory)
+
+	if _, found := inventory.Resources[0].Properties["encryption"]; found {
+		t.Error("encryption property was populated despite AccessDenied")
+	}
+
+	for _, category := range []string{
+		"s3_public_access_block",
+		"s3_bucket_policy_status",
+		"s3_versioning",
+		"s3_logging",
+		"s3_ownership_controls",
+	} {
+		coverage, found := findAWSCoverage(inventory, category)
+		if !found {
+			t.Errorf("%s coverage not found", category)
+			continue
+		}
+		if coverage.Status != CoverageCompleted {
+			t.Errorf("%s status = %q, want %q (message: %s)",
+				category, coverage.Status, CoverageCompleted, coverage.Message)
+		}
+		if coverage.ResourceCount != 1 {
+			t.Errorf("%s resource count = %d, want 1", category, coverage.ResourceCount)
+		}
+	}
+
+	encryptionCoverage, found := findAWSCoverage(inventory, "s3_encryption")
+	if !found {
+		t.Fatal("s3_encryption coverage not found")
+	}
+	if encryptionCoverage.Status != CoveragePermissionDenied {
+		t.Errorf("s3_encryption status = %q, want %q",
+			encryptionCoverage.Status, CoveragePermissionDenied)
+	}
+	if encryptionCoverage.ResourceCount != 0 {
+		t.Errorf("s3_encryption resource count = %d, want 0", encryptionCoverage.ResourceCount)
+	}
+	if !strings.Contains(encryptionCoverage.Message, "AccessDenied") {
+		t.Errorf("s3_encryption message = %q, want AccessDenied detail", encryptionCoverage.Message)
+	}
+}
+
+func TestAWSCollectorDiscoverS3BucketsWithPagination(t *testing.T) {
+	next := "page-2"
+	created := time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC)
+
+	s3Mock := &mockAWSS3Discovery{
+		pages: map[string]*s3.ListBucketsOutput{
+			"": {
+				Buckets: []s3types.Bucket{
+					{
+						Name:         aws.String("audit-evidence"),
+						BucketArn:    aws.String("arn:aws:s3:::audit-evidence"),
+						BucketRegion: aws.String("eu-north-1"),
+						CreationDate: &created,
+					},
+				},
+				ContinuationToken: &next,
+			},
+			"page-2": {
+				Buckets: []s3types.Bucket{
+					{
+						Name:         aws.String("audit-logs"),
+						BucketRegion: aws.String("ap-south-1"),
+					},
+					{
+						Name: aws.String("region-unknown"),
+					},
+				},
+			},
+		},
+	}
+
+	inventory := Inventory{}
+	collector := &AWSCollector{S3Client: s3Mock, Region: "eu-north-1"}
+	collector.discoverS3(context.Background(), &inventory)
+
+	if s3Mock.calls != 2 {
+		t.Fatalf("ListBuckets calls = %d, want 2", s3Mock.calls)
+	}
+	if got, want := strings.Join(s3Mock.tokens, ","), ",page-2"; got != want {
+		t.Errorf("ListBuckets tokens = %q, want %q", got, want)
+	}
+	if len(s3Mock.maxBuckets) != 2 || s3Mock.maxBuckets[0] != 1000 || s3Mock.maxBuckets[1] != 1000 {
+		t.Errorf("MaxBuckets values = %v, want [1000 1000]", s3Mock.maxBuckets)
+	}
+	if len(inventory.Resources) != 3 {
+		t.Fatalf("resources = %d, want 3", len(inventory.Resources))
+	}
+
+	wantRegions := map[string]string{
+		"audit-evidence": "eu-north-1",
+		"audit-logs":     "ap-south-1",
+		"region-unknown": "",
+	}
+	for _, resource := range inventory.Resources {
+		if resource.Type != "aws.s3.bucket" {
+			t.Errorf("%s type = %q, want aws.s3.bucket", resource.ID, resource.Type)
+		}
+		if resource.Region != wantRegions[resource.ID] {
+			t.Errorf("%s region = %q, want %q", resource.ID, resource.Region, wantRegions[resource.ID])
+		}
+	}
+	if got := inventory.Resources[0].Properties["bucket_arn"]; got != "arn:aws:s3:::audit-evidence" {
+		t.Errorf("bucket ARN = %#v", got)
+	}
+	if got := inventory.Resources[0].Properties["creation_date"]; got != created.Format(time.RFC3339) {
+		t.Errorf("creation date = %#v, want %q", got, created.Format(time.RFC3339))
+	}
+
+	coverage, found := findAWSCoverage(inventory, "s3_buckets")
+	if !found {
+		t.Fatal("s3_buckets coverage not found")
+	}
+	if coverage.Status != CoverageCompleted || coverage.ResourceCount != 3 {
+		t.Errorf("S3 coverage = %s/%d, want completed/3", coverage.Status, coverage.ResourceCount)
+	}
+}
+
+func TestAWSCollectorDiscoverS3EmptyListing(t *testing.T) {
+	s3Mock := &mockAWSS3Discovery{
+		pages: map[string]*s3.ListBucketsOutput{
+			"": {},
+		},
+	}
+	inventory := Inventory{}
+	(&AWSCollector{S3Client: s3Mock}).discoverS3(context.Background(), &inventory)
+
+	coverage, found := findAWSCoverage(inventory, "s3_buckets")
+	if !found {
+		t.Fatal("s3_buckets coverage not found")
+	}
+	if coverage.Status != CoverageNoData {
+		t.Errorf("S3 coverage status = %s, want no_data", coverage.Status)
+	}
+	if len(inventory.Resources) != 0 {
+		t.Errorf("resources = %d, want 0", len(inventory.Resources))
+	}
+}
+
+func TestAWSCollectorDiscoverS3RepeatedContinuationToken(t *testing.T) {
+	next := "page-2"
+	s3Mock := &mockAWSS3Discovery{
+		pages: map[string]*s3.ListBucketsOutput{
+			"": {
+				Buckets:           []s3types.Bucket{{Name: aws.String("first-bucket")}},
+				ContinuationToken: &next,
+			},
+			"page-2": {
+				Buckets:           []s3types.Bucket{{Name: aws.String("second-bucket")}},
+				ContinuationToken: &next,
+			},
+		},
+	}
+	inventory := Inventory{}
+	(&AWSCollector{S3Client: s3Mock}).discoverS3(context.Background(), &inventory)
+
+	coverage, found := findAWSCoverage(inventory, "s3_buckets")
+	if !found {
+		t.Fatal("s3_buckets coverage not found")
+	}
+	if coverage.Status != CoveragePartial {
+		t.Errorf("S3 coverage status = %s, want partial", coverage.Status)
+	}
+	if len(inventory.Resources) != 2 {
+		t.Errorf("resources = %d, want 2", len(inventory.Resources))
+	}
+}
+
+func TestAWSCollectorDiscoverS3LaterPageFailurePreservesResults(t *testing.T) {
+	next := "page-2"
+	s3Mock := &mockAWSS3Discovery{
+		pages: map[string]*s3.ListBucketsOutput{
+			"": {
+				Buckets:           []s3types.Bucket{{Name: aws.String("first-bucket")}},
+				ContinuationToken: &next,
+			},
+		},
+		listErrors: map[string]error{
+			"page-2": errors.New("simulated S3 listing failure"),
+		},
+	}
+	inventory := Inventory{}
+	(&AWSCollector{S3Client: s3Mock}).discoverS3(context.Background(), &inventory)
+
+	if len(inventory.Resources) != 1 || inventory.Resources[0].ID != "first-bucket" {
+		t.Errorf("resources after later-page failure = %#v, want first-bucket preserved", inventory.Resources)
+	}
+	coverage, found := findAWSCoverage(inventory, "s3_buckets")
+	if !found {
+		t.Fatal("s3_buckets coverage not found")
+	}
+	if coverage.Status != CoveragePartial || coverage.ResourceCount != 1 {
+		t.Errorf("S3 coverage = %s/%d, want partial/1", coverage.Status, coverage.ResourceCount)
+	}
+}
+
+func TestAWSPropagateS3BucketDiscoveryCoverage(t *testing.T) {
+	categories := []string{
+		"s3_public_access_block",
+		"s3_bucket_policy_status",
+		"s3_encryption",
+		"s3_versioning",
+		"s3_logging",
+		"s3_ownership_controls",
+	}
+
+	testCases := []struct {
+		name            string
+		discoveryStatus CoverageStatus
+		configStatus    CoverageStatus
+		wantStatus      CoverageStatus
+	}{
+		{
+			name:            "partial discovery propagates to completed configuration",
+			discoveryStatus: CoveragePartial,
+			configStatus:    CoverageCompleted,
+			wantStatus:      CoveragePartial,
+		},
+		{
+			name:            "permission denied propagates to no-data configuration",
+			discoveryStatus: CoveragePermissionDenied,
+			configStatus:    CoverageNoData,
+			wantStatus:      CoveragePermissionDenied,
+		},
+		{
+			name:            "category-specific permission failure is preserved",
+			discoveryStatus: CoveragePartial,
+			configStatus:    CoveragePermissionDenied,
+			wantStatus:      CoveragePermissionDenied,
+		},
+		{
+			name:            "partial category status is not downgraded",
+			discoveryStatus: CoverageError,
+			configStatus:    CoveragePartial,
+			wantStatus:      CoveragePartial,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			inventory := Inventory{
+				Coverage: []Coverage{
+					{
+						Category: "s3_buckets",
+						Status:   tc.discoveryStatus,
+						Message:  "simulated bucket enumeration issue",
+					},
+				},
+			}
+			for _, category := range categories {
+				inventory.Coverage = append(inventory.Coverage, Coverage{
+					Category: category,
+					Status:   tc.configStatus,
+					Message:  "configuration inspection result",
+				})
+			}
+
+			awsPropagateS3BucketDiscoveryCoverage(&inventory)
+
+			for _, category := range categories {
+				coverage, found := findAWSCoverage(inventory, category)
+				if !found {
+					t.Errorf("%s coverage not found", category)
+					continue
+				}
+				if coverage.Status != tc.wantStatus {
+					t.Errorf("%s status = %q, want %q",
+						category, coverage.Status, tc.wantStatus)
+				}
+				if !strings.Contains(coverage.Message, "simulated bucket enumeration issue") {
+					t.Errorf("%s message = %q, missing discovery context",
+						category, coverage.Message)
+				}
+			}
+		})
+	}
+}
+
+func TestAWSCollectorDiscoverS3ConfigurationDoesNotHideDiscoveryFailure(t *testing.T) {
+	inventory := Inventory{
+		Coverage: []Coverage{
+			{
+				Category: "s3_buckets",
+				Status:   CoveragePermissionDenied,
+				Message:  "ListBuckets access denied",
+			},
+		},
+	}
+
+	collector := &AWSCollector{
+		S3ClientFactory: func(region string) AWSS3BucketConfigAPI {
+			t.Fatalf("regional client factory called unexpectedly for region %q", region)
+			return nil
+		},
+	}
+
+	collector.discoverS3BucketConfiguration(context.Background(), &inventory)
+
+	categories := []string{
+		"s3_public_access_block",
+		"s3_bucket_policy_status",
+		"s3_encryption",
+		"s3_versioning",
+		"s3_logging",
+		"s3_ownership_controls",
+	}
+	for _, category := range categories {
+		coverage, found := findAWSCoverage(inventory, category)
+		if !found {
+			t.Errorf("%s coverage not found", category)
+			continue
+		}
+		if coverage.Status != CoveragePermissionDenied {
+			t.Errorf("%s status = %q, want %q",
+				category, coverage.Status, CoveragePermissionDenied)
+		}
+		if !strings.Contains(coverage.Message, "ListBuckets access denied") {
+			t.Errorf("%s message = %q, missing bucket discovery failure",
+				category, coverage.Message)
+		}
+	}
 }
 
 func findAWSCoverage(inventory Inventory, category string) (Coverage, bool) {
@@ -1234,8 +2063,8 @@ func TestAWSCollectorDiscoverRecordsSuccessfulIdentityCoverage(t *testing.T) {
 		t.Errorf("AccountID = %q, want %q", inventory.AccountID, accountID)
 	}
 
-	if len(inventory.Coverage) != 10 {
-		t.Fatalf("coverage entries = %d, want 10", len(inventory.Coverage))
+	if len(inventory.Coverage) != 17 {
+		t.Fatalf("coverage entries = %d, want 17", len(inventory.Coverage))
 	}
 	for _, category := range []string{
 		"organizations_metadata",
@@ -1246,6 +2075,13 @@ func TestAWSCollectorDiscoverRecordsSuccessfulIdentityCoverage(t *testing.T) {
 		"ec2_subnets",
 		"ec2_volumes",
 		"ec2_snapshots",
+		"s3_buckets",
+		"s3_public_access_block",
+		"s3_bucket_policy_status",
+		"s3_encryption",
+		"s3_versioning",
+		"s3_logging",
+		"s3_ownership_controls",
 	} {
 		coverage, found := findAWSCoverage(inventory, category)
 		if !found {
